@@ -41,12 +41,23 @@ public:
 
     void b_transport(tlm::tlm_generic_payload& txn, sc_core::sc_time& t)
     {
+        if (txn.get_command() != tlm::TLM_WRITE_COMMAND) {
+            txn.set_response_status(tlm::TLM_COMMAND_ERROR_RESPONSE);
+            return;
+        }
+        const unsigned int len = txn.get_data_length();
         uint8_t* data = txn.get_data_ptr();
-        sc_assert(data != NULL);
-        for (unsigned int i = 0; i < txn.get_streaming_width(); i++) {
+        if (len > 0 && data == nullptr) {
+            txn.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
+            return;
+        }
+        const unsigned int width = txn.get_streaming_width();
+        const unsigned int n = (width > 0 && width < len) ? width : len;
+        for (unsigned int i = 0; i < n; i++) {
             socket.enqueue(static_cast<unsigned char>(data[i]));
             SCP_DEBUG(())("loop_back_backend: sending {}", static_cast<char>(data[i]));
         }
+        txn.set_response_status(tlm::TLM_OK_RESPONSE);
     }
 
     ~loop_back_backend() {}
