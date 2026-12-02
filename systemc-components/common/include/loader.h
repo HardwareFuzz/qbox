@@ -265,7 +265,7 @@ protected:
                 std::string addr_str = gs::cci_get<std::string>(m_broker, name + ".addr_str");
                 std::string val_str = gs::cci_get<std::string>(m_broker, name + ".value_str");
                 bool byte_swap = false;
-                byte_swap = gs::cci_get<bool>(m_broker, name + ".byte_swap", byte_swap);
+                gs::cci_get<bool>(m_broker, name + ".byte_swap", byte_swap);
                 SCP_INFO(())("Loading csv file {}, ({}) to {:#x}", file, (name + ".csv_file"), addr);
                 csv_load(file, addr, addr_str, val_str, byte_swap);
                 read = true;
@@ -394,9 +394,9 @@ public:
                 continue;
             }
             const std::string addr = std::string(row[addr_i]);
-            uint64_t value = std::stoll(std::string(row[value_i]), nullptr, 0);
+            uint64_t value = std::stoull(std::string(row[value_i]), nullptr, 0);
             if (byte_swap) value = byte_swap32(value);
-            uint64_t addr_p = std::stoll(addr, nullptr, 0) + offset;
+            uint64_t addr_p = std::stoull(addr, nullptr, 0) + offset;
             send(addr_p, (uint8_t*)(&value), sizeof(value));
         }
     }
