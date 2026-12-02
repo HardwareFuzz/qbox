@@ -86,11 +86,11 @@ private:
         return m_base_addr + offset;
     }
 
-    sc_dt::uint64 map_txn_addr(tlm::tlm_generic_payload& trans)
+    bool map_txn_addr(tlm::tlm_generic_payload& trans, sc_dt::uint64& mapped_addr)
     {
         sc_dt::uint64 addr = trans.get_address();
         sc_dt::uint64 len = trans.get_data_length();
-        sc_dt::uint64 mapped_addr = addr;
+        mapped_addr = addr;
         sc_dt::uint64 target_end;
         sc_dt::uint64 mapped_end;
         sc_dt::uint64 txn_end = addr;
@@ -100,18 +100,22 @@ private:
         if (range_valid && mapped_range_valid && txn_valid && addr >= m_base_addr && txn_end <= target_end) {
             mapped_addr = addr_fw(addr);
             trans.set_address(mapped_addr);
-        } else {
-            SCP_FATAL(()) << "The txn [addr: 0x" << std::hex << addr << "] len: 0x" << std::hex << len
-                          << ", doesn't belong to the target_socket base address: 0x" << std::hex << m_base_addr
-                          << " size: 0x" << std::hex << m_mapping_size;
+            return true;
         }
-        return mapped_addr;
+        SCP_WARN(()) << "The txn [addr: 0x" << std::hex << addr << "] len: 0x" << std::hex << len
+                     << ", doesn't belong to the target_socket base address: 0x" << std::hex << m_base_addr
+                     << " size: 0x" << std::hex << m_mapping_size;
+        return false;
     }
 
     void b_transport(tlm::tlm_generic_payload& trans, sc_core::sc_time& delay)
     {
         sc_dt::uint64 orig_addr = trans.get_address();
-        sc_dt::uint64 mapped_addr = map_txn_addr(trans);
+        sc_dt::uint64 mapped_addr = 0;
+        if (!map_txn_addr(trans, mapped_addr)) {
+            trans.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+            return;
+        }
         SCP_DEBUG(()) << "b_transport to addr: 0x" << std::hex << orig_addr << " will be mapped to addr: 0x" << std::hex
                       << mapped_addr;
         initiator_socket->b_transport(trans, delay);
@@ -121,7 +125,11 @@ private:
     unsigned int transport_dbg(tlm::tlm_generic_payload& trans)
     {
         sc_dt::uint64 orig_addr = trans.get_address();
-        sc_dt::uint64 mapped_addr = map_txn_addr(trans);
+        sc_dt::uint64 mapped_addr = 0;
+        if (!map_txn_addr(trans, mapped_addr)) {
+            trans.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+            return 0;
+        }
         SCP_DEBUG(()) << "transport_dbg to addr: 0x" << std::hex << orig_addr << " will be mapped to addr: 0x"
                       << std::hex << mapped_addr;
         unsigned int ret = initiator_socket->transport_dbg(trans);
@@ -132,7 +140,10 @@ private:
     bool get_direct_mem_ptr(tlm::tlm_generic_payload& trans, tlm::tlm_dmi& dmi_data)
     {
         sc_dt::uint64 orig_addr = trans.get_address();
-        sc_dt::uint64 mapped_addr = map_txn_addr(trans);
+        sc_dt::uint64 mapped_addr = 0;
+        if (!map_txn_addr(trans, mapped_addr)) {
+            return false;
+        }
         bool ret = initiator_socket->get_direct_mem_ptr(trans, dmi_data);
         trans.set_address(orig_addr);
         if (ret) {
