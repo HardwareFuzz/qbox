@@ -6,6 +6,7 @@
 
 #include <elf_loader.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <fcntl.h>
@@ -60,7 +61,9 @@ static std::vector<elf_loader::segment> get_segments(Elf* elf)
     if (err) SCP_FATAL("elf_loader") << "elf_getphdrnum failed: " << elf_errmsg(err);
 
     std::vector<elf_loader::segment> segments;
+    if (count == 0) return segments;
     typename T::Elf_Phdr* hdr = T::elf_getphdr(elf);
+    if (hdr == nullptr) SCP_FATAL("elf_loader") << "elf_getphdr failed: " << elf_errmsg(-1);
     for (uint64_t i = 0; i < count; i++, hdr++) {
         if (hdr->p_type == PT_LOAD) {
             bool r = hdr->p_flags & PF_R;
@@ -79,10 +82,14 @@ static void read_sections(Elf* elf)
     Elf_Scn* scn = nullptr;
     while ((scn = elf_nextscn(elf, scn)) != nullptr) {
         typename T::Elf_Shdr* shdr = T::elf_getshdr(scn);
-        if (shdr->sh_type != SHT_SYMTAB) continue;
+        if (shdr == nullptr || shdr->sh_type != SHT_SYMTAB) continue;
 
+        if (shdr->sh_entsize < sizeof(typename T::Elf_Sym)) continue;
         Elf_Data* data = elf_getdata(scn, nullptr);
-        size_t num_symbols = shdr->sh_size / shdr->sh_entsize;
+        if (data == nullptr || data->d_buf == nullptr) continue;
+
+        const size_t avail = std::min<size_t>(shdr->sh_size, data->d_size);
+        const size_t num_symbols = avail / sizeof(typename T::Elf_Sym);
         typename T::Elf_Sym* syms = (typename T::Elf_Sym*)(data->d_buf);
 
         for (size_t i = 0; i < num_symbols; i++) {
