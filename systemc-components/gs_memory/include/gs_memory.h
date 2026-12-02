@@ -91,7 +91,7 @@ class gs_memory : public sc_core::sc_module
         void doreset()
         {
             SCP_WARN((), m_mem.name())("Reset (block at offset {:x})", m_address);
-            for (unsigned int i = 0; i < N; i++) {
+            for (unsigned int i = 0; i < m_sub_blocks.size(); i++) {
                 if (m_sub_blocks[i]) m_sub_blocks[i]->doreset();
             }
             if (m_mem.p_init_mem && m_ptr) {
