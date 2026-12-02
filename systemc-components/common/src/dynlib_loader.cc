@@ -28,7 +28,12 @@ extern "C" {
  */
 void global_set_cci_param(char* key, uint64_t val)
 {
-    auto b = cci::cci_get_broker();
+    if (key == nullptr || key[0] == '\0') {
+        return;
+    }
+    auto b = sc_core::sc_get_current_object() != nullptr
+                 ? cci::cci_get_broker()
+                 : cci::cci_get_global_broker(cci::cci_originator("global_set_cci_param"));
     auto b_key = b.get_param_handle(key);
 
     if (b_key.is_valid()) {
@@ -150,6 +155,9 @@ public:
 
     void* get_symbol(const char* name)
     {
+        if (m_lib == nullptr || name == nullptr || name[0] == '\0') {
+            return nullptr;
+        }
         void* symbol = nullptr;
 #if defined(_WIN32)
         symbol = reinterpret_cast<void*>(GetProcAddress((HMODULE)m_lib, name));
@@ -206,10 +214,10 @@ private:
             if (found) break;
         }
 #elif defined(__linux__)
-        struct link_map* map;
-        dlinfo(handle, RTLD_DI_LINKMAP, &map);
-
-        if (map) path = map->l_name;
+        struct link_map* map = nullptr;
+        if (handle != nullptr && dlinfo(handle, RTLD_DI_LINKMAP, &map) == 0 && map != nullptr) {
+            path = map->l_name;
+        }
 #elif defined(_WIN32)
         // Not applicable on Windows
         path = nullptr;
@@ -225,7 +233,9 @@ private:
 #else
         handle = dlopen(lib_name.c_str(), RTLD_NOW);
         if (handle == nullptr) {
-            m_last_error = "load_library_internal: Library " + lib_name + " is not loaded (" + dlerror() + ").";
+            const char* err = dlerror();
+            m_last_error = "load_library_internal: Library " + lib_name + " is not loaded (" +
+                           std::string(err ? err : "unknown error") + ").";
         }
 #endif
         return handle;
@@ -255,14 +265,15 @@ private:
         }
 
         const char* path = dlpath(handle);
+        std::string path_copy = (path != nullptr) ? std::string(path) : std::string();
         dlclose(handle);
 
-        if (path == nullptr) {
+        if (path_copy.empty()) {
             m_last_error = "Failed to get the loaded library path.";
             return "";
         }
 
-        return fs::path(path);
+        return fs::path(path_copy);
 #endif
     }
 
@@ -335,7 +346,8 @@ private:
 
         void* handle = dlopen(temp_template, RTLD_LOCAL | RTLD_NOW);
         if (handle == nullptr) {
-            m_last_error = dlerror();
+            const char* err = dlerror();
+            m_last_error = err ? err : "dlopen failed";
             fs::remove(temp_template);
             return nullptr;
         }
@@ -350,6 +362,11 @@ private:
 public:
     qemu::LibraryLoaderIface::LibraryIfacePtr load_library(const std::string& lib_name, bool load_as_separate_instance)
     {
+        if (lib_name.empty()) {
+            m_last_error = "load_library: empty library name";
+            return nullptr;
+        }
+
         // If a separate instance of the shared library is requested and the library has been already loaded
         // the library must be copied into a new location and loaded from there.
         if (load_as_separate_instance && is_library_loaded(lib_name)) {
@@ -360,7 +377,6 @@ public:
         // Load the library
         void* handle = load_library_internal(lib_name);
         if (handle == nullptr) {
-            m_last_error = get_last_error();
             return nullptr;
         }
 
