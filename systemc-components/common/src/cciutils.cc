@@ -4,7 +4,64 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include <cctype>
 #include <cciutils.h>
+
+namespace {
+bool natural_less(const std::string& a, const std::string& b)
+{
+    size_t ia = 0, ib = 0;
+    const size_t na = a.size(), nb = b.size();
+
+    while (ia < na && ib < nb) {
+        const unsigned char ca = static_cast<unsigned char>(a[ia]);
+        const unsigned char cb = static_cast<unsigned char>(b[ib]);
+
+        if (std::isdigit(ca) && std::isdigit(cb)) {
+            size_t ja = ia, jb = ib;
+            while (ja < na && std::isdigit(static_cast<unsigned char>(a[ja]))) {
+                ++ja;
+            }
+            while (jb < nb && std::isdigit(static_cast<unsigned char>(b[jb]))) {
+                ++jb;
+            }
+
+            size_t sa = ia, sb = ib;
+            while (sa < ja && a[sa] == '0') {
+                ++sa;
+            }
+            while (sb < jb && b[sb] == '0') {
+                ++sb;
+            }
+
+            const size_t len_a = ja - sa;
+            const size_t len_b = jb - sb;
+            if (len_a != len_b) {
+                return len_a < len_b;
+            }
+            for (size_t k = 0; k < len_a; ++k) {
+                if (a[sa + k] != b[sb + k]) {
+                    return a[sa + k] < b[sb + k];
+                }
+            }
+
+            ia = ja;
+            ib = jb;
+        } else {
+            if (ca != cb) {
+                return ca < cb;
+            }
+            ++ia;
+            ++ib;
+        }
+    }
+
+    if (ia != na || ib != nb) {
+        return ia == na;
+    }
+    return a < b;
+}
+} // namespace
 
 using namespace cci;
 
@@ -72,7 +129,7 @@ std::list<std::string> gs::sc_cci_children(sc_core::sc_module_name name)
     for (auto p : uncon) {
         children.push_back(p.first.substr(l, p.first.find(".", l) - l));
     }
-    children.sort();
+    children.sort(natural_less);
     children.unique();
     return children;
 }
@@ -103,7 +160,7 @@ std::list<std::string> gs::sc_cci_list_items(sc_core::sc_module_name module_name
         std::regex_search(p.first, match, search);
         children.push_back(p.first.substr(l, (match.length() - l) - (match.str().back() == '.' ? 1 : 0)));
     }
-    children.sort();
+    children.sort(natural_less);
     children.unique();
     return children;
 }
