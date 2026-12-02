@@ -13,6 +13,7 @@
 #include "tlm.h"
 #include "tlm_utils/simple_target_socket.h"
 #include <tlm_sockets_buswidth.h>
+#include <cstring>
 #include <module_factory_registery.h>
 
 /**
@@ -27,25 +28,42 @@ protected:
 public:
     void b_transport(tlm::tlm_generic_payload & trans, sc_core::sc_time & delay)
     {
+        unsigned char* ptr = trans.get_data_ptr();
+        const unsigned int len = trans.get_data_length();
         switch (trans.get_command()) {
         case tlm::TLM_READ_COMMAND: {
-            uint32_t data = 0;
-            *reinterpret_cast<uint32_t*>(trans.get_data_ptr()) = 0;
+            if (len > 0 && ptr == nullptr) {
+                trans.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
+                return;
+            }
+            if (len > 0) {
+                std::memset(ptr, 0, len);
+            }
             trans.set_response_status(tlm::TLM_OK_RESPONSE);
             break;
         }
         case tlm::TLM_WRITE_COMMAND: {
-            auto value = *reinterpret_cast<uint32_t*>(trans.get_data_ptr());
+            if (len > 0 && ptr == nullptr) {
+                trans.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
+                return;
+            }
+            uint64_t value = 0;
+            const unsigned int copy_len = len > sizeof(value) ? sizeof(value) : len;
+            if (copy_len > 0) {
+                std::memcpy(&value, ptr, copy_len);
+            }
             if (value) {
                 auto previous_actions = sc_core::sc_report_handler::set_actions(sc_core::SC_ERROR,
                                                                                 sc_core::SC_LOG | sc_core::SC_DISPLAY);
                 SC_REPORT_ERROR("Exiter", ("Abnormal value: " + std::to_string(value)).c_str());
                 sc_core::sc_report_handler::set_actions(sc_core::SC_ERROR, previous_actions);
             }
+            trans.set_response_status(tlm::TLM_OK_RESPONSE);
             sc_core::sc_stop();
             break;
         }
         default:
+            trans.set_response_status(tlm::TLM_COMMAND_ERROR_RESPONSE);
             SCP_ERR(()) << "TLM command not supported";
             break;
         }
