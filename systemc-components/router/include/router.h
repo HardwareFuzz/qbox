@@ -759,9 +759,16 @@ private:
         if (ti->use_offset) trans.set_address(addr);
         if (status) {
             if (ti->use_offset) {
-                assert(dmi_data.get_start_address() < ti->size);
-                dmi_data.set_start_address(ti->address + dmi_data.get_start_address());
-                dmi_data.set_end_address(ti->address + dmi_data.get_end_address());
+                sc_dt::uint64 dmi_start = dmi_data.get_start_address();
+                sc_dt::uint64 dmi_end = dmi_data.get_end_address();
+                if (ti->size == 0 || dmi_start >= ti->size || dmi_end < dmi_start) {
+                    return false;
+                }
+                if (dmi_end >= ti->size) {
+                    dmi_end = ti->size - 1;
+                }
+                dmi_data.set_start_address(ti->address + dmi_start);
+                dmi_data.set_end_address(ti->address + dmi_end);
             }
             /* ensure we dont overspill the 'hole' we have in the address map */
             if (dmi_data.get_start_address() < dmi_data_hole.get_start_address()) {
@@ -789,13 +796,36 @@ private:
      * @param start The start address of the invalidated region.
      * @param end The end address of the invalidated region.
      */
+    void invalidate_target_range(const std::shared_ptr<target_info>& ti, int id, sc_dt::uint64 start, sc_dt::uint64 end)
+    {
+        if (!ti || end < start) return;
+        if (ti->use_offset) {
+            if (ti->size == 0 || start >= ti->size) return;
+            sc_dt::uint64 max_rel_end = ti->size - 1;
+            sc_dt::uint64 rel_end = (end > max_rel_end) ? max_rel_end : end;
+            sc_dt::uint64 max_u64 = std::numeric_limits<sc_dt::uint64>::max();
+            sc_dt::uint64 inv_start = (start > max_u64 - ti->address) ? max_u64 : (ti->address + start);
+            sc_dt::uint64 inv_end = (rel_end > max_u64 - ti->address) ? max_u64 : (ti->address + rel_end);
+            if (inv_end < inv_start) return;
+            invalidate_direct_mem_ptr_ts(id, inv_start, inv_end);
+        } else {
+            invalidate_direct_mem_ptr_ts(id, start, end);
+        }
+    }
+
     void invalidate_direct_mem_ptr(int id, sc_dt::uint64 start, sc_dt::uint64 end)
     {
-        if (id_targets[id]->use_offset) {
-            start = id_targets[id]->address + start;
-            end = id_targets[id]->address + end;
+        lazy_initialize();
+        if (id < 0 || static_cast<size_t>(id) >= id_targets.size()) return;
+        const auto& primary = id_targets[id];
+        invalidate_target_range(primary, id, start, end);
+        if (primary->use_offset) {
+            for (const auto& alias : alias_targets) {
+                if (alias->index == primary->index) {
+                    invalidate_target_range(alias, id, start, end);
+                }
+            }
         }
-        invalidate_direct_mem_ptr_ts(id, start, end);
     }
 
     /**
