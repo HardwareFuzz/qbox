@@ -112,63 +112,62 @@ private:
         // be constructed during elaboration
         uint32_t p_client_size;
         uint32_t p_version;
+        bool valid_client_signal(int client, int signal) const
+        {
+            return client >= 0 && static_cast<uint32_t>(client) < p_client_size &&
+                   signal >= 0 && static_cast<uint32_t>(signal) < p_client_size;
+        }
         bool status(int client, int signal)
         {
-            assert(client < p_client_size);
-            assert(signal < p_client_size);
+            if (!valid_client_signal(client, signal)) return false;
             if (signal < 32)
-                return (regs[CLIENT_SIGNAL_STATUS_0_n + client] & (1 << signal)) != 0;
+                return (regs[CLIENT_SIGNAL_STATUS_0_n + client] & (1u << signal)) != 0;
             else
-                return (regs[CLIENT_SIGNAL_STATUS_1_n + client] & (1 << (signal - 32))) != 0;
+                return (regs[CLIENT_SIGNAL_STATUS_1_n + client] & (1u << (signal - 32))) != 0;
         }
         bool enable(int client, int signal)
         {
-            assert(client < p_client_size);
-            assert(signal < p_client_size);
+            if (!valid_client_signal(client, signal)) return false;
             if (signal < 32)
-                return (regs[CLIENT_ENABLE_STATUS_0_n + client] & (1 << signal)) != 0;
+                return (regs[CLIENT_ENABLE_STATUS_0_n + client] & (1u << signal)) != 0;
             else
-                return (regs[CLIENT_ENABLE_STATUS_1_n + client] & (1 << (signal - 32))) != 0;
+                return (regs[CLIENT_ENABLE_STATUS_1_n + client] & (1u << (signal - 32))) != 0;
         }
 
         void set_status(int client, int signal)
         {
-            assert(client < p_client_size);
-            assert(signal < p_client_size);
+            if (!valid_client_signal(client, signal)) return;
             if (signal < 32)
-                regs[CLIENT_SIGNAL_STATUS_0_n + client] |= (1 << signal);
+                regs[CLIENT_SIGNAL_STATUS_0_n + client] |= (1u << signal);
             else
-                regs[CLIENT_SIGNAL_STATUS_1_n + client] |= (1 << (signal - 32));
+                regs[CLIENT_SIGNAL_STATUS_1_n + client] |= (1u << (signal - 32));
         }
 
         void clear_status(int client, int signal)
         {
-            assert(client < p_client_size);
-            assert(signal < p_client_size);
+            if (!valid_client_signal(client, signal)) return;
             if (signal < 32)
-                regs[CLIENT_SIGNAL_STATUS_0_n + client] &= ~(1 << signal);
+                regs[CLIENT_SIGNAL_STATUS_0_n + client] &= ~(1u << signal);
             else
-                regs[CLIENT_SIGNAL_STATUS_1_n + client] &= ~(1 << (signal - 32));
+                regs[CLIENT_SIGNAL_STATUS_1_n + client] &= ~(1u << (signal - 32));
         }
 
         void set_enable(int client, int signal)
         {
-            assert(client < p_client_size);
-            assert(signal < p_client_size);
+            if (!valid_client_signal(client, signal)) return;
             if (signal < 32)
-                regs[CLIENT_ENABLE_STATUS_0_n + client] |= (1 << signal);
+                regs[CLIENT_ENABLE_STATUS_0_n + client] |= (1u << signal);
             else
-                regs[CLIENT_ENABLE_STATUS_1_n + client] |= (1 << (signal - 32));
+                regs[CLIENT_ENABLE_STATUS_1_n + client] |= (1u << (signal - 32));
         }
 
         void clear_enable(int client, int signal)
         {
-            assert(client < p_client_size);
-            assert(signal < p_client_size);
+            if (!valid_client_signal(client, signal)) return;
             if (signal < 32)
-                regs[CLIENT_ENABLE_STATUS_0_n + client] &= ~(1 << signal);
+                regs[CLIENT_ENABLE_STATUS_0_n + client] &= ~(1u << signal);
             else
-                regs[CLIENT_ENABLE_STATUS_1_n + client] &= ~(1 << (signal - 32));
+                regs[CLIENT_ENABLE_STATUS_1_n + client] &= ~(1u << (signal - 32));
         }
 
         void reset()
@@ -350,34 +349,38 @@ protected:
                     client[p][c].regs[RECV_ID] = 0xffffffff;
                     client[p][c].regs[RECV_ID_PHYS] = 0xffffffff;
                 }
-                switch (p) {
-                case MPROC:
-                    safe_write(irq_mproc[c], irqcount != 0);
-                    break;
-                case COMPUTE_L0:
-                    safe_write(irq_compute_l0[c], irqcount != 0);
-                    break;
-                case COMPUTE_L1:
-                    safe_write(irq_compute_l1[c], irqcount != 0);
-                    break;
-                case PCIE_MSI:
-                    safe_write(irq_pcie_msi[c], irqcount != 0);
-                    break;
-                default:
-                    SCP_FATAL(()) << "Unsupported IPCC protocol " << p;
+                if (c < static_cast<int>(p_num_irq.get_value())) {
+                    switch (p) {
+                    case MPROC:
+                        safe_write(irq_mproc[c], irqcount != 0);
+                        break;
+                    case COMPUTE_L0:
+                        safe_write(irq_compute_l0[c], irqcount != 0);
+                        break;
+                    case COMPUTE_L1:
+                        safe_write(irq_compute_l1[c], irqcount != 0);
+                        break;
+                    case PCIE_MSI:
+                        safe_write(irq_pcie_msi[c], irqcount != 0);
+                        break;
+                    default:
+                        SCP_FATAL(()) << "Unsupported IPCC protocol " << p;
+                    }
                 }
             }
-            if (allirqcount >= 1) {
-                if (!irq_status[c]) {
-                    SCP_INFO(()) << "SEND IRQ " << c;
-                    irq_status[c] = true;
-                    safe_write(irq[c], true);
-                }
-            } else {
-                if (irq_status[c]) {
-                    SCP_INFO(()) << "CLEAR IRQ " << c;
-                    irq_status[c] = false;
-                    safe_write(irq[c], false);
+            if (c < static_cast<int>(p_num_irq.get_value())) {
+                if (allirqcount >= 1) {
+                    if (!irq_status[c]) {
+                        SCP_INFO(()) << "SEND IRQ " << c;
+                        irq_status[c] = true;
+                        safe_write(irq[c], true);
+                    }
+                } else {
+                    if (irq_status[c]) {
+                        SCP_INFO(()) << "CLEAR IRQ " << c;
+                        irq_status[c] = false;
+                        safe_write(irq[c], false);
+                    }
                 }
             }
         }
@@ -387,11 +390,10 @@ protected:
         unsigned int len = txn.get_data_length();
         unsigned char* ptr = txn.get_data_ptr();
         sc_dt::uint64 addr = txn.get_address();
-        if (len > sizeof(client)) {
-            txn.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+        if (len != sizeof(uint32_t) || (addr & 0x3ULL) != 0) {
+            txn.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
             return;
         }
-        assert(len == 4);
 
         int c = (addr / 0x1000) & 0x3f;
         uint64_t p = addr / 0x40000;
