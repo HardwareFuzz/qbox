@@ -127,54 +127,51 @@ class port_fnct : public tlm_utils::simple_target_socket<port_fnct, DEFAULT_TLM_
 
     void b_transport(tlm::tlm_generic_payload& txn, sc_core::sc_time& delay)
     {
-        if (m_pre_read_fncts.size() || m_pre_write_fncts.size() || m_post_read_fncts.size() ||
-            m_post_write_fncts.size()) {
-            if (!m_in_callback) {
-                m_in_callback = true;
-                switch (txn.get_response_status()) {
-                case tlm::TLM_INCOMPLETE_RESPONSE:
-                    switch (txn.get_command()) {
-                    case tlm::TLM_READ_COMMAND:
-                        if (m_pre_read_fncts.size()) {
-                            SCP_INFO(())("Pre-Read callbacks: {}", my_name());
-                            for (auto& cb : m_pre_read_fncts) (*cb)(txn, delay);
-                        }
-                        break;
-                    case tlm::TLM_WRITE_COMMAND:
-                        if (m_pre_write_fncts.size()) {
-                            SCP_INFO(())("Pre-Write callbacks: {}", my_name());
-                            for (auto& cb : m_pre_write_fncts) (*cb)(txn, delay);
-                        }
-                        break;
-                    default:
-                        break;
+        if (!m_in_callback) {
+            m_in_callback = true;
+            switch (txn.get_response_status()) {
+            case tlm::TLM_INCOMPLETE_RESPONSE:
+                switch (txn.get_command()) {
+                case tlm::TLM_READ_COMMAND:
+                    if (m_pre_read_fncts.size()) {
+                        SCP_INFO(())("Pre-Read callbacks: {}", my_name());
+                        for (auto& cb : m_pre_read_fncts) (*cb)(txn, delay);
                     }
-                    capture_txn_pre(txn);
                     break;
-                case tlm::TLM_OK_RESPONSE:
-                    handle_mask_post(txn);
-                    switch (txn.get_command()) {
-                    case tlm::TLM_READ_COMMAND:
-                        if (m_post_read_fncts.size()) {
-                            SCP_INFO(())("Post-Read callbacks: {}", my_name());
-                            for (auto& cb : m_post_read_fncts) (*cb)(txn, delay);
-                        }
-                        break;
-                    case tlm::TLM_WRITE_COMMAND:
-                        if (m_post_write_fncts.size()) {
-                            SCP_INFO(())("Post-Write callbacks: {}", my_name());
-                            for (auto& cb : m_post_write_fncts) (*cb)(txn, delay);
-                        }
-                        break;
-                    default:
-                        break;
+                case tlm::TLM_WRITE_COMMAND:
+                    if (m_pre_write_fncts.size()) {
+                        SCP_INFO(())("Pre-Write callbacks: {}", my_name());
+                        for (auto& cb : m_pre_write_fncts) (*cb)(txn, delay);
                     }
                     break;
                 default:
                     break;
                 }
-                m_in_callback = false;
+                capture_txn_pre(txn);
+                break;
+            case tlm::TLM_OK_RESPONSE:
+                handle_mask_post(txn);
+                switch (txn.get_command()) {
+                case tlm::TLM_READ_COMMAND:
+                    if (m_post_read_fncts.size()) {
+                        SCP_INFO(())("Post-Read callbacks: {}", my_name());
+                        for (auto& cb : m_post_read_fncts) (*cb)(txn, delay);
+                    }
+                    break;
+                case tlm::TLM_WRITE_COMMAND:
+                    if (m_post_write_fncts.size()) {
+                        SCP_INFO(())("Post-Write callbacks: {}", my_name());
+                        for (auto& cb : m_post_write_fncts) (*cb)(txn, delay);
+                    }
+                    break;
+                default:
+                    break;
+                }
+                break;
+            default:
+                break;
             }
+            m_in_callback = false;
         }
         txn.set_dmi_allowed(false);
     }
@@ -568,7 +565,7 @@ public:
         : m_regname(_name)
         , m_path(path)
         , port_fnct(_name, path)
-        , proxy_data<TYPE>(SCP_LOGGER_NAME(), _name, path, offset, number, mask)
+        , proxy_data<TYPE>(SCP_LOGGER_NAME(), _name, path, offset, number, 0, sizeof(TYPE) * 8, mask)
     {
         std::string n(name());
         SCP_LOGGER_NAME().features[0] = parent(n) + "." + _name;
@@ -596,7 +593,7 @@ public:
     void operator=(TYPE value) { proxy_data<TYPE>::set(value); }
     operator TYPE() { return proxy_data<TYPE>::get(); }
 
-    void operator=(gs_register<TYPE>& other) { proxy_data<TYPE>::set(proxy_data<TYPE>::get()); }
+    void operator=(gs_register<TYPE>& other) { proxy_data<TYPE>::set(other.proxy_data<TYPE>::get()); }
     void operator+=(TYPE other) { proxy_data<TYPE>::set(proxy_data<TYPE>::get() + other); }
     void operator-=(TYPE other) { proxy_data<TYPE>::set(proxy_data<TYPE>::get() - other); }
     void operator/=(TYPE other)
