@@ -49,9 +49,9 @@ gs::SharedMemoryCleaner::SharedMemoryCleaner()
 
 gs::SharedMemoryCleaner::~SharedMemoryCleaner()
 {
-    if (munmap(m_named_shm_registry, sizeof(m_named_shm_registry)) == -1) {
+    if (munmap(m_named_shm_registry, sizeof(*m_named_shm_registry)) == -1) {
         SCP_FATAL(()) << "failed to munmap shm_cleaner_info struct at: 0x" << std::hex << m_named_shm_registry
-                      << " with size: 0x" << std::hex << sizeof(m_named_shm_registry)
+                      << " with size: 0x" << std::hex << sizeof(*m_named_shm_registry)
                       << " error: " << std::strerror(errno);
     }
 }
@@ -300,7 +300,7 @@ uint8_t* gs::MemoryServices::map_mem_join(const std::string& memname, size_t siz
 uint8_t* gs::MemoryServices::map_mem_create(const std::string& memname, uint64_t size, int* fd)
 {
     uint8_t* addr = map_mem_create(memname, size);
-    if (addr == nullptr) {
+    if (addr != nullptr && fd != nullptr) {
         *fd = get_shmem_fd(memname);
     }
 
