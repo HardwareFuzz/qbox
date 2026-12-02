@@ -542,7 +542,17 @@ public:
         if (m_finished) return;
         if (m_invalidate_observer) m_invalidate_observer(start_range, end_range);
         SCP_DEBUG(()) << "DMI invalidate [0x" << std::hex << start_range << ", 0x" << std::hex << end_range << "]";
-        if (!m_inst || !m_cpu.valid()) return;
+        if (!m_inst) return;
+        if (!m_cpu.valid()) {
+            const bool topology_locked = m_inst->get().is_iothread_locked();
+            if (!topology_locked) m_inst->get().lock_iothread();
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                invalidate_single_range(start_range, end_range);
+            }
+            if (!topology_locked) m_inst->get().unlock_iothread();
+            return;
+        }
         std::lock_guard<std::mutex> lock(m_mutex);
         m_ranges.push_back(std::make_pair(start_range, end_range));
         m_cpu.async_run([this] { invalidate_ranges_safe_cb(); });
