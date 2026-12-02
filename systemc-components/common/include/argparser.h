@@ -42,25 +42,47 @@ protected:
      * @param arg The "foo=bar" cmd line argument.
      * @return std::pair<std::string, std::string> key-value pair of the cmd line argument.
      */
+    static bool is_valid_json_value(const std::string& v)
+    {
+        const auto prev = sc_core::sc_report_handler::set_actions("/Accellera/CCI/CCI_VALUE_FAILURE",
+                                                                  sc_core::SC_THROW);
+        bool ok = false;
+        try {
+            cci::cci_value parsed = cci::cci_value::from_json(v);
+            ok = !parsed.is_null() || v == "null";
+        } catch (...) {
+            ok = false;
+        }
+        sc_core::sc_report_handler::set_actions("/Accellera/CCI/CCI_VALUE_FAILURE", prev);
+        return ok;
+    }
+
+    static std::string quote_json_string(const std::string& raw)
+    {
+        std::string out = "\"";
+        for (unsigned char c : raw) {
+            if (c == '"' || c == '\\') {
+                out.push_back('\\');
+            }
+            out.push_back(static_cast<char>(c));
+        }
+        out.push_back('"');
+        return out;
+    }
+
     std::pair<std::string, std::string> get_key_val_args(const std::string& arg)
     {
-        std::stringstream ss(arg);
-        std::string key, value;
-
-        if (!std::getline(ss, key, '=')) {
+        const auto eq = arg.find('=');
+        if (eq == std::string::npos || eq == 0) {
             SCP_FATAL(()) << "parameter name not found!" << std::endl;
         }
-        if (!std::getline(ss, value)) {
-            SCP_FATAL(()) << "parameter value not found!" << std::endl;
-        }
+        std::string key = arg.substr(0, eq);
+        std::string value = arg.substr(eq + 1);
 
-        // If the value doesn't look like valid JSON, treat it as a string
-        // by wrapping it in quotes. This allows command lines like:
-        //   -p key=multithread    (instead of -p key=\"multithread\")
-        // which makes CTest's "Command:" log line copy-pasteable.
-        if (!value.empty() && value[0] != '"' && value[0] != '[' && value[0] != '{' && value != "true" &&
-            value != "false" && value != "null" && !std::isdigit(value[0]) && value[0] != '-') {
-            value = "\"" + value + "\"";
+        if (value.empty()) {
+            value = "\"\"";
+        } else if (!is_valid_json_value(value)) {
+            value = quote_json_string(value);
         }
 
         SCP_INFO(()) << "Setting param " << key << " to value " << value;
@@ -81,14 +103,15 @@ protected:
 
         bool luafile_found = false;
         char* images_dir = NULL;
-        // getopt permutes argv array, so copy it to argv_cp
+        // getopt permutes argv array, so copy it to argv_cp (NULL-terminated per POSIX)
+        const int safe_argc = argc > 0 ? argc : 0;
         std::vector<std::unique_ptr<char[]>> argv_cp;
-        char* argv_cp_raw[argc];
-        for (int i = 0; i < argc; i++) {
+        std::vector<char*> argv_cp_raw(static_cast<size_t>(safe_argc) + 1, nullptr);
+        for (int i = 0; i < safe_argc; i++) {
             size_t len = strlen(argv[i]) + 1; // count \0
             argv_cp.emplace_back(std::make_unique<char[]>(len));
             strcpy(argv_cp[i].get(), argv[i]);
-            argv_cp_raw[i] = argv_cp[i].get();
+            argv_cp_raw[static_cast<size_t>(i)] = argv_cp[static_cast<size_t>(i)].get();
         }
 
         // configure getopt
@@ -104,15 +127,15 @@ protected:
                                          { 0, 0, 0, 0 } };
 
         // parse --images-dir first to make it available to every lua config
-        while (1) {
-            int c = getopt_long(argc, argv_cp_raw, optstring, long_options, 0);
+        while (safe_argc > 0) {
+            int c = getopt_long(safe_argc, argv_cp_raw.data(), optstring, long_options, 0);
             if (c == EOF) break;
             if (c == 'i') images_dir = optarg;
         }
         optind = 0; // reset of getopt
 
-        while (1) {
-            int c = getopt_long(argc, argv_cp_raw, optstring, long_options, 0);
+        while (safe_argc > 0) {
+            int c = getopt_long(safe_argc, argv_cp_raw.data(), optstring, long_options, 0);
             if (c == EOF) break;
 
             switch (c) {
