@@ -109,6 +109,9 @@ public:
         if (m_loaded.count(sc_name)) return true;
         m_loaded.insert(sc_name);
 
+        if (!node.IsObject() || !node.HasMember("NAME") || !node["NAME"].IsString()) {
+            SCP_FATAL(())("Missing or invalid NAME field in JSON node for {}", sc_name);
+        }
         SCP_INFO(())
         ("JSON read into sc object {} from JSON node {}", sc_name, node["NAME"].GetString());
 
@@ -166,7 +169,11 @@ public:
                 else
                     mem_address = getNumber(m["ADDRESS"]) + (is_platform ? address : 0);
                 uint64_t mem_size = (m.HasMember("SIZE") ? getNumber(m["SIZE"]) : 0);
-                m_max_size = std::max(m_max_size, (mem_address + mem_size - (is_platform ? m_base_address : 0)));
+                const uint64_t mem_end = mem_address + mem_size;
+                const uint64_t mem_base = is_platform ? m_base_address : 0;
+                if (mem_end >= mem_base) {
+                    m_max_size = std::max(m_max_size, mem_end - mem_base);
+                }
                 cci_set(broker, sn + ".target_socket.address", mem_address);
                 cci_set(broker, sn + ".target_socket.size", mem_size);
                 cci_set(broker, sn + ".target_socket.relative_addresses", true);
@@ -177,7 +184,10 @@ public:
             uint64_t mod_size = 0;
             uint64_t mod_address = getNumber(node["ADDRESS"]);
             if (node.HasMember("SIZE")) mod_size = getNumber(node["SIZE"]);
-            m_max_size = std::max(m_max_size, (mod_address + mod_size - m_base_address));
+            const uint64_t mod_end = mod_address + mod_size;
+            if (mod_end >= m_base_address) {
+                m_max_size = std::max(m_max_size, mod_end - m_base_address);
+            }
             cci_set(broker, sc_name + ".target_socket.address", mod_address);
             cci_set(broker, sc_name + ".target_socket.size", mod_size);
             cci_set(broker, sc_name + ".target_socket.relative_addresses", true);
@@ -241,12 +251,14 @@ public:
             }
         } else {
             std::string mod_name = std::string(_router->name());
-            std::string container_name = mod_name.substr(0, mod_name.find_last_of("."));
-            gs::ModuleFactory::ContainerBase* container = dynamic_cast<gs::ModuleFactory::ContainerBase*>(
-                gs::find_sc_obj(nullptr, container_name));
+            const auto dot = mod_name.find_last_of(".");
+            std::string container_name = (dot == std::string::npos) ? std::string() : mod_name.substr(0, dot);
+            gs::ModuleFactory::ContainerBase* container = container_name.empty()
+                ? nullptr
+                : dynamic_cast<gs::ModuleFactory::ContainerBase*>(gs::find_sc_obj(nullptr, container_name));
             if (!container) {
-                SCP_ERR(())
-                ("parent module: {} is not a container)", container_name);
+                SCP_FATAL(())
+                ("parent module: {} is not a container", container_name);
             }
             m_router = std::dynamic_pointer_cast<gs::router<>>(
                 container->find_module_by_name(std::string(_router->name())));

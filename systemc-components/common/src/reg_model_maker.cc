@@ -58,9 +58,11 @@ std::string json_zip_archive::get_json_topname()
 {
     auto zip_arch_file_names = get_file_names_in_zip_archive();
     std::string ret = "";
+    const std::string ext = ".json";
     for (const auto& file_name : zip_arch_file_names) {
-        if (file_name.find(".json", file_name.length() - std::string(".json").length()) != file_name.npos) {
-            ret = file_name.substr(0, file_name.length() - std::string(".json").length());
+        if (file_name.length() > ext.length() &&
+            file_name.compare(file_name.length() - ext.length(), ext.length(), ext) == 0) {
+            ret = file_name.substr(0, file_name.length() - ext.length());
             break;
         }
     }
@@ -73,8 +75,10 @@ std::string json_zip_archive::get_bin_file_name()
 {
     auto zip_arch_file_names = get_file_names_in_zip_archive();
     std::string ret = "";
+    const std::string ext = ".bin";
     for (const auto& file_name : zip_arch_file_names) {
-        if (file_name.find(".bin", file_name.length() - std::string(".bin").length()) != file_name.npos) {
+        if (file_name.length() >= ext.length() &&
+            file_name.compare(file_name.length() - ext.length(), ext.length(), ext) == 0) {
             ret = file_name;
             break;
         }
@@ -89,8 +93,10 @@ uint64_t json_zip_archive::get_bin_file_size()
     zip_stat_t z_stat;
     auto zip_arch_file_names = get_file_names_in_zip_archive();
     std::string bin_file_name;
+    const std::string ext = ".bin";
     for (const auto& file_name : zip_arch_file_names) {
-        if (file_name.find(".bin", file_name.length() - std::string(".bin").length()) != file_name.npos) {
+        if (file_name.length() >= ext.length() &&
+            file_name.compare(file_name.length() - ext.length(), ext.length(), ext) == 0) {
             bin_file_name = file_name;
             break;
         }
@@ -119,19 +125,21 @@ rapidjson::Document& json_zip_archive::get_json(std::string file, rapidjson::Doc
         return d;
     }
 
-    char* json_info = (char*)malloc(stat.size + 1);
     zip_file_t* fd = zip_fopen(m_archive, file.c_str(), ZIP_FL_NOCASE);
-    if (zip_fread(fd, json_info, stat.size) != stat.size) {
+    if (fd == nullptr) {
+        SCP_FATAL(())("Unable to open {} in archive: {}", file, get_archive_name());
+    }
+    std::string json_info(stat.size, '\0');
+    zip_int64_t nread = zip_fread(fd, json_info.data(), stat.size);
+    zip_fclose(fd);
+    if (nread < 0 || static_cast<zip_uint64_t>(nread) != stat.size) {
         SCP_FATAL(())("Unable to read {} in archive: {}", file, get_archive_name());
     }
-    json_info[stat.size] = '\0';
 
-    d.Parse(json_info);
+    d.Parse(json_info.c_str());
     if (d.HasParseError()) {
         SCP_FATAL(())("Unable to parse {} in archive: {}", stat.name, get_archive_name());
     }
-    zip_fclose(fd);
-    free(json_info);
     return d;
 }
 
