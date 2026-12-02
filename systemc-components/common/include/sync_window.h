@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#ifndef _GS_SYNC_WINDOW_H_
+#define _GS_SYNC_WINDOW_H_
+
 #include <systemc>
 #include <tlm>
 #include <cci_configuration>
@@ -57,7 +60,7 @@ class sc_sync_window : public sc_core::sc_module, public sc_core::sc_prim_channe
     sc_core::sc_event m_sweep_ev;
     sc_ob_event m_step_ev;
     sc_event m_update_ev;
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
     sc_sync_policy policy;
     gs::runonsysc m_sc; // run attach/detach_suspending on the SystemC thread
 
@@ -79,10 +82,18 @@ private:
 
     std::function<void(const window&)> m_other_async_set_window_fn;
 
+    static sc_core::sc_time saturating_add(const sc_core::sc_time& a, const sc_core::sc_time& b)
+    {
+        const sc_core::sc_time max_t = sc_core::sc_max_time();
+        if (b >= max_t - a) {
+            return max_t;
+        }
+        return a + b;
+    }
+
     void do_other_async_set_window_fn(window w)
     {
         if (m_other_async_set_window_fn) {
-            auto now = sc_core::sc_time_stamp();
             m_other_async_set_window_fn(w);
         }
     }
@@ -91,16 +102,22 @@ private:
     void step_helper()
     {
         auto now = sc_core::sc_time_stamp();
-        auto to = m_window.to;
+        window cur_win;
+        {
+            std::lock_guard<std::mutex> lg(m_mutex);
+            cur_win = m_window;
+        }
+        auto to = cur_win.to;
         SCP_INFO(()) << "End window check"
-                     << " their window " << m_window.from << " " << to;
+                     << " their window " << cur_win.from << " " << to;
 
         if (now >= to) {
             sc_core::sc_unsuspend_all(); // such that pending activity is valid if it's needed below.
 
             /* We should suspend at this point, and wait for the other side to catch up */
-            SCP_TRACE(()) << "Suspend at: " << now << " quantum: " << policy.quantum();
-            do_other_async_set_window_fn({ now, now + policy.quantum() });
+            const auto q = policy.quantum();
+            SCP_TRACE(()) << "Suspend at: " << now << " quantum: " << q;
+            do_other_async_set_window_fn({ now, saturating_add(now, q) });
 
             if (!policy.keep_alive()) async_attach_suspending();
             sc_core::sc_suspend_all();
@@ -120,11 +137,16 @@ private:
     void sweep_helper()
     {
         auto now = sc_core::sc_time_stamp();
+        window cur_win;
+        {
+            std::lock_guard<std::mutex> lg(m_mutex);
+            cur_win = m_window;
+        }
 
         SCP_INFO(()) << "Done sweep"
-                     << " their window " << m_window.from << " - " << m_window.to;
+                     << " their window " << cur_win.from << " - " << cur_win.to;
 
-        do_other_async_set_window_fn({ now, now + policy.quantum() });
+        do_other_async_set_window_fn({ now, saturating_add(now, policy.quantum()) });
     }
 
     /* Manage the Sync aync update  */
@@ -173,7 +195,11 @@ public:
      * @brief Check if the sync_window is currently attached.
      * @return true if attached, false if detached
      */
-    bool is_attached() const { return m_is_attached; }
+    bool is_attached() const
+    {
+        std::lock_guard<std::mutex> lg(m_mutex);
+        return m_is_attached;
+    }
     /**
      * @brief Attach to the primitive channel's suspend/resume mechanism for time synchronization.
      *
@@ -182,9 +208,15 @@ public:
      */
     void attach()
     {
+        {
+            std::lock_guard<std::mutex> lg(m_mutex);
+            if (m_is_attached) {
+                return;
+            }
+            m_is_attached = true;
+        }
         /* Run on the SystemC thread; wait=false so a BQL-holding caller can't deadlock. */
         m_sc.run_on_sysc([this] { async_attach_suspending(); }, false);
-        m_is_attached = true;
     }
     /**
      * @brief Detach from the primitive channel's suspend/resume mechanism and fully open the time window.
@@ -198,13 +230,28 @@ public:
      */
     void detach(const sc_core::sc_time now = sc_core::SC_ZERO_TIME)
     {
-        async_set_window({ now, sc_core::sc_max_time() }); // setting open window before detaching, since
-                                                           // async_set_window required an attached window.
+        {
+            std::lock_guard<std::mutex> lg(m_mutex);
+            if (!m_is_attached) {
+                return;
+            }
+            const window open_w = { now, sc_core::sc_max_time() };
+            m_incomming_window = open_w;
+            if (!(open_w == m_window)) {
+                SCP_INFO(()) << "sync " << open_w.from << " " << open_w.to;
+                async_request_update();
+            }
+            m_is_attached = false;
+        }
         m_sc.run_on_sysc([this] { async_detach_suspending(); }, false);
-        m_is_attached = false;
     }
     void bind(sc_sync_window* other)
     {
+        if (other == nullptr) {
+            SC_REPORT_WARNING("sc_sync_window", "bind() called with null peer sc_sync_window");
+            m_other_async_set_window_fn = nullptr;
+            return;
+        }
         if (m_other_async_set_window_fn) {
             SC_REPORT_WARNING("sc_sync_window",
                               "m_other_async_set_window_fn was already registered or other "
@@ -239,3 +286,5 @@ public:
 };
 
 } // namespace sc_core
+
+#endif // _GS_SYNC_WINDOW_H_
