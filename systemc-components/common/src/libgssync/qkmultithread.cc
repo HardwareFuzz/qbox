@@ -42,6 +42,9 @@ void tlm_quantumkeeper_multithread::timehandler()
          * async_event's last-one-wins pending state semantics.
          */
         m_tick.async_detach_suspending();
+        if (m_extern_waiting) {
+            cond.notify_all();
+        }
         return;
     }
     if ((get_current_time() > sc_core::sc_time_stamp())) {
@@ -59,7 +62,9 @@ void tlm_quantumkeeper_multithread::timehandler()
         sc_core::sc_suspend_all();
     }
 
-    cond.notify_all(); // nudge the sync thread, in case it's waiting for us
+    if (m_extern_waiting && time_to_sync() > sc_core::SC_ZERO_TIME) {
+        cond.notify_all(); // wake the sync thread once run budget is available
+    }
 }
 
 tlm_quantumkeeper_multithread::~tlm_quantumkeeper_multithread()
@@ -72,7 +77,11 @@ tlm_quantumkeeper_multithread::~tlm_quantumkeeper_multithread()
 // but it's functions may be called from other threads
 // The QK may be instanced outside of elaboration
 tlm_quantumkeeper_multithread::tlm_quantumkeeper_multithread()
-    : m_systemc_thread_id(std::this_thread::get_id()), status(NONE), m_tick(false) /* handle attach manually */
+    : m_systemc_thread_id(std::this_thread::get_id())
+    , m_systemc_waiting(false)
+    , m_extern_waiting(false)
+    , m_tick(false)
+    , status(NONE) /* handle attach manually */
 {
     SCP_TRACE(())("Constructor");
     sc_core::sc_spawn_options opt;
@@ -101,9 +110,14 @@ bool tlm_quantumkeeper_multithread::is_sysc_thread() const
 void tlm_quantumkeeper_multithread::start(std::function<void()> job)
 {
     SCP_TRACE(())("Start");
-    status = RUNNING;
-    m_tick.async_attach_suspending();
-    m_tick.notify(sc_core::SC_ZERO_TIME);
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (status != RUNNING) {
+            status = RUNNING;
+            m_tick.async_attach_suspending();
+            m_tick.notify(sc_core::SC_ZERO_TIME);
+        }
+    }
     if (job) {
         std::thread t(job);
         m_worker_thread = std::move(t);
@@ -151,17 +165,29 @@ sc_core::sc_time tlm_quantumkeeper_multithread::time_to_sync()
  * Overloaded Functions
  */
 
-void tlm_quantumkeeper_multithread::inc(const sc_core::sc_time& t) { m_local_time += t; }
+void tlm_quantumkeeper_multithread::inc(const sc_core::sc_time& t)
+{
+    std::unique_lock<std::mutex> lock(mutex);
+    m_local_time += t;
+}
 
 /* NB, if used outside SystemC, SystemC time may vary */
 void tlm_quantumkeeper_multithread::set(const sc_core::sc_time& t)
 {
     SCP_TRACE(())("Set {}s", t.to_seconds());
-    // quietly refuse to move time backwards
-    if (t + sc_core::sc_time_stamp() >= m_local_time) {
-        m_local_time = t + sc_core::sc_time_stamp(); // NB, we store the absolute time.
+    std::unique_lock<std::mutex> lock(mutex);
+    /* Do not advance m_local_time from concurrent timers while the external
+     * thread is already blocked in sync() waiting for SystemC to catch up. */
+    if (!m_extern_waiting) {
+        // quietly refuse to move time backwards
+        sc_core::sc_time target = t + sc_core::sc_time_stamp();
+        if (target >= m_local_time) {
+            m_local_time = target; // NB, we store the absolute time.
+        }
     }
-    m_tick.notify(sc_core::SC_ZERO_TIME);
+    if (m_systemc_waiting) {
+        m_tick.notify(sc_core::SC_ZERO_TIME);
+    }
 }
 
 void tlm_quantumkeeper_multithread::sync()
@@ -176,7 +202,9 @@ void tlm_quantumkeeper_multithread::sync()
     } else {
         std::unique_lock<std::mutex> lock(mutex);
         /* Wake up the SystemC thread if it's waiting for us to keep up */
-        m_tick.notify(sc_core::SC_ZERO_TIME);
+        if (m_systemc_waiting) {
+            m_tick.notify(sc_core::SC_ZERO_TIME);
+        }
         /* Wait for some run budget */
         m_extern_waiting = true;
         while (status == RUNNING && time_to_sync() == sc_core::SC_ZERO_TIME) {
@@ -191,9 +219,12 @@ void tlm_quantumkeeper_multithread::sync()
 
 void tlm_quantumkeeper_multithread::reset()
 {
+    std::unique_lock<std::mutex> lock(mutex);
     // As we use absolute time, we reset to the current sc_time
     m_local_time = sc_core::sc_time_stamp();
-    m_tick.notify(sc_core::SC_ZERO_TIME);
+    if (m_systemc_waiting || status != RUNNING) {
+        m_tick.notify(sc_core::SC_ZERO_TIME);
+    }
 }
 
 sc_core::sc_time tlm_quantumkeeper_multithread::get_current_time() const { return m_local_time; }
