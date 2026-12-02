@@ -206,9 +206,8 @@ void gs::SigHandler::_start_pass_signal_handler()
 void gs::SigHandler::pass_sig_handler(int sig)
 {
     SigHandler::get().set_sig_num(sig);
-    char ch[1] = { 's' };
-    ssize_t bytes_written = ::write(SigHandler::get().get_write_sock_end(), &ch, 1);
-    if (bytes_written < 0) _Exit(EXIT_FAILURE);
+    ssize_t bytes_written = ::write(SigHandler::get().get_write_sock_end(), &sig, sizeof(sig));
+    if (bytes_written < 0 && errno != EAGAIN && errno != EWOULDBLOCK) _Exit(EXIT_FAILURE);
 }
 
 void gs::SigHandler::force_exit_sig_handler(int sig)
@@ -227,7 +226,10 @@ void gs::SigHandler::set_nosig_chld_stop() { exit_act.sa_flags = SA_NOCLDSTOP; }
 void gs::SigHandler::block_curr_handled_signals()
 {
     reset_block_set();
-    for (auto sig_cb_pair : m_signals) add_to_block_set(sig_cb_pair.first);
+    {
+        std::lock_guard<std::mutex> lock(signals_mutex);
+        for (auto sig_cb_pair : m_signals) add_to_block_set(sig_cb_pair.first);
+    }
     block_signal_set();
 }
 
@@ -296,12 +298,28 @@ void gs::SigHandler::_start_pass_signal_handler()
             } else if (self_pipe_monitor.revents & POLLIN) {
                 std::lock_guard<std::mutex> lock(cb_mutex);
                 if (stop_running) break;
-                char ch[1];
-                if (read(self_pipe_monitor.fd, ch, 1) == -1) {
+                int recv_sig = 0;
+                ssize_t rbytes = read(self_pipe_monitor.fd, &recv_sig, sizeof(recv_sig));
+                if (rbytes == -1) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                     perror("pipe read");
                     exit(EXIT_FAILURE);
                 }
-                if (m_signals[sig_num] == Handler_CB::EXIT) {
+                if (rbytes != static_cast<ssize_t>(sizeof(recv_sig))) continue;
+                Handler_CB cb_type = Handler_CB::PASS;
+                bool has_err_msg = false;
+                std::string err_msg;
+                {
+                    std::lock_guard<std::mutex> slock(signals_mutex);
+                    auto sit = m_signals.find(recv_sig);
+                    if (sit != m_signals.end()) cb_type = sit->second;
+                    auto eit = error_signals.find(recv_sig);
+                    if (eit != error_signals.end()) {
+                        has_err_msg = true;
+                        err_msg = eit->second;
+                    }
+                }
+                if (cb_type == Handler_CB::EXIT) {
                     stop_running = true;
                     _change_sig_cbs_to_dfl();
                     if (sc_core::sc_get_status() < sc_core::SC_RUNNING) {
@@ -319,12 +337,12 @@ void gs::SigHandler::_start_pass_signal_handler()
                         handlers.clear();
                         async_request_update();
                     }
-                    if (!error_signals.empty() && error_signals.find(sig_num) != error_signals.end()) {
-                        std::cerr << "\nFatal error: " << error_signals[sig_num] << std::endl;
+                    if (has_err_msg) {
+                        std::cerr << "\nFatal error: " << err_msg << std::endl;
                         _Exit(EXIT_FAILURE);
                     }
                 } else {
-                    for (auto handler_pair : handlers) handler_pair.second(sig_num);
+                    for (auto handler_pair : handlers) handler_pair.second(recv_sig);
                 }
             } else {
                 exit(EXIT_FAILURE);
@@ -344,6 +362,7 @@ gs::SigHandler::SigHandler()
     memset(&ign_act, 0, sizeof(ign_act));
     memset(&pass_act, 0, sizeof(pass_act));
     memset(&exit_act, 0, sizeof(exit_act));
+    memset(&force_exit_act, 0, sizeof(force_exit_act));
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, self_sockpair_fd) == -1) {
         perror("SigHnadler socketpair");
         std::exit(EXIT_FAILURE);
@@ -405,15 +424,22 @@ gs::ProcAliveHandler::ProcAliveHandler(): stop_running(false) { init_peer_conn_c
 
 gs::ProcAliveHandler::~ProcAliveHandler()
 {
-    close(m_sock_pair_fds[0]);
-    close(m_sock_pair_fds[1]);
     stop_running = true;
     if (parent_alive_checker.joinable()) parent_alive_checker.join();
     if (child_waiter.joinable()) child_waiter.join();
+    if (m_sock_pair_fds[0] >= 0) {
+        close(m_sock_pair_fds[0]);
+        m_sock_pair_fds[0] = -1;
+    }
+    if (m_sock_pair_fds[1] >= 0) {
+        close(m_sock_pair_fds[1]);
+        m_sock_pair_fds[1] = -1;
+    }
 }
 
 void gs::ProcAliveHandler::wait_child(pid_t cpid)
 {
+    if (child_waiter.joinable()) child_waiter.join();
     child_waiter = std::thread(
         [](pid_t cpid) {
             pid_t m_wpid;
@@ -421,10 +447,15 @@ void gs::ProcAliveHandler::wait_child(pid_t cpid)
             for (;;) {
                 m_wpid = waitpid(cpid, &wstatus, 0);
                 if (m_wpid == -1) {
-                    exit(EXIT_FAILURE);
+                    if (errno == EINTR) continue;
+                    break;
                 }
                 if (WIFEXITED(wstatus)) {
                     std::cerr << "process (" << m_wpid << ") exited, status= " << WEXITSTATUS(wstatus) << std::endl;
+                    break;
+                }
+                if (WIFSIGNALED(wstatus)) {
+                    std::cerr << "process (" << m_wpid << ") terminated by signal " << WTERMSIG(wstatus) << std::endl;
                     break;
                 }
             } // end for
@@ -434,6 +465,8 @@ void gs::ProcAliveHandler::wait_child(pid_t cpid)
 
 void gs::ProcAliveHandler::recv_sockpair_fds_from_remote(int fd0, int fd1)
 {
+    if (m_sock_pair_fds[0] >= 0 && m_sock_pair_fds[0] != fd0) close(m_sock_pair_fds[0]);
+    if (m_sock_pair_fds[1] >= 0 && m_sock_pair_fds[1] != fd1) close(m_sock_pair_fds[1]);
     m_sock_pair_fds[0] = fd0;
     m_sock_pair_fds[1] = fd1;
 }
@@ -453,7 +486,13 @@ void gs::ProcAliveHandler::init_peer_conn_checker()
     }
 }
 
-void gs::ProcAliveHandler::setup_parent_conn_checker() { close(m_sock_pair_fds[1]); }
+void gs::ProcAliveHandler::setup_parent_conn_checker()
+{
+    if (m_sock_pair_fds[1] >= 0) {
+        close(m_sock_pair_fds[1]);
+        m_sock_pair_fds[1] = -1;
+    }
+}
 
 /**
  * same thread parent connected checker
@@ -461,13 +500,17 @@ void gs::ProcAliveHandler::setup_parent_conn_checker() { close(m_sock_pair_fds[1
 void gs::ProcAliveHandler::check_parent_conn_sth(std::function<void()> on_parent_exit)
 {
     _set_ppid();
-    close(m_sock_pair_fds[0]);
+    if (m_sock_pair_fds[0] >= 0) {
+        close(m_sock_pair_fds[0]);
+        m_sock_pair_fds[0] = -1;
+    }
     struct pollfd parent_connected_monitor;
     parent_connected_monitor.fd = m_sock_pair_fds[1];
     parent_connected_monitor.events = POLLIN;
     int ret = 0;
     while (!stop_running) {
         ret = poll(&parent_connected_monitor, 1, 500);
+        if (stop_running) break;
         if ((ret == -1 && errno == EINTR) || (ret == 0) /*timeout*/)
             continue;
         else if (parent_connected_monitor.revents & (POLLHUP | POLLERR | POLLNVAL)) {
