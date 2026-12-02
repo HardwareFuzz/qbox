@@ -185,8 +185,12 @@ class PassRPC : public sc_core::sc_module, public transaction_forwarder_if<PASS>
         info << " len:" << trans.get_data_length();
         unsigned char* ptr = trans.get_data_ptr();
         info << " returned with data 0x";
-        for (int i = trans.get_data_length(); i; i--) {
-            info << std::setw(2) << std::setfill('0') << std::hex << (unsigned int)(ptr[i - 1]);
+        if (ptr) {
+            for (unsigned int i = trans.get_data_length(); i; i--) {
+                info << std::setw(2) << std::setfill('0') << std::hex << (unsigned int)(ptr[i - 1]);
+            }
+        } else {
+            info << "<null>";
         }
         info << " status:" << trans.get_response_status() << " ";
         if (trans.is_dmi_allowed()) info << " DMI OK ";
@@ -274,8 +278,18 @@ class PassRPC : public sc_core::sc_module, public transaction_forwarder_if<PASS>
 
         void to_tlm(tlm::tlm_dmi& other)
         {
-            if (m_shmem_size == 0) return;
-            other.set_dmi_ptr(m_shmem_offset + MemoryServices::get().map_mem_join(m_shmem_fn, m_shmem_size));
+            if (m_shmem_size == 0 || m_shmem_offset >= m_shmem_size) {
+                other.allow_none();
+                other.set_dmi_ptr(nullptr);
+                return;
+            }
+            unsigned char* base = MemoryServices::get().map_mem_join(m_shmem_fn, m_shmem_size);
+            if (!base) {
+                other.allow_none();
+                other.set_dmi_ptr(nullptr);
+                return;
+            }
+            other.set_dmi_ptr(m_shmem_offset + base);
             other.set_start_address(m_dmi_start_address);
             other.set_end_address(m_dmi_end_address);
             other.set_granted_access((tlm::tlm_dmi::dmi_access_e)m_dmi_access);
@@ -362,10 +376,11 @@ class PassRPC : public sc_core::sc_module, public transaction_forwarder_if<PASS>
             }
 
             if (!m_byte_enable_length) {
-                other.set_byte_enable_ptr(nullptr);
+                tmp.set_byte_enable_ptr(nullptr);
             } else {
                 tmp.set_byte_enable_ptr(reinterpret_cast<unsigned char*>(m_byte_enable.data()));
             }
+            tmp.set_command(other.get_command());
             tmp.set_data_length(m_length);
             tmp.set_byte_enable_length(m_byte_enable_length);
             tmp.set_response_status((tlm::tlm_response_status)m_response_status);
@@ -620,6 +635,10 @@ private:
     void fw_b_transport(int id, tlm::tlm_generic_payload& trans, sc_core::sc_time& delay) override
     {
         SCP_DEBUG(()) << "calling b_transport on initiator_socket_" << id << " " << scp::scp_txn_tostring(trans);
+        if (id < 0 || static_cast<size_t>(id) >= initiator_sockets.size() || initiator_sockets[id].size() == 0) {
+            trans.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+            return;
+        }
         initiator_sockets[id]->b_transport(trans, delay);
         SCP_DEBUG(()) << "return from b_transport on initiator_socket_" << id << " " << scp::scp_txn_tostring(trans);
     }
@@ -627,6 +646,10 @@ private:
     unsigned int fw_transport_dbg(int id, tlm::tlm_generic_payload& trans) override
     {
         SCP_DEBUG(()) << "calling transport_dbg on initiator_socket_" << id << " " << scp::scp_txn_tostring(trans);
+        if (id < 0 || static_cast<size_t>(id) >= initiator_sockets.size() || initiator_sockets[id].size() == 0) {
+            trans.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+            return 0;
+        }
         unsigned int ret = initiator_sockets[id]->transport_dbg(trans);
         SCP_DEBUG(()) << "return from transport_dbg on initiator_socket_" << id << " " << scp::scp_txn_tostring(trans);
         return ret;
@@ -635,6 +658,9 @@ private:
     bool fw_get_direct_mem_ptr(int id, tlm::tlm_generic_payload& trans, tlm::tlm_dmi& dmi_data) override
     {
         SCP_DEBUG(()) << "calling get_direct_mem_ptr on initiator_socket_" << id << " " << scp::scp_txn_tostring(trans);
+        if (id < 0 || static_cast<size_t>(id) >= initiator_sockets.size() || initiator_sockets[id].size() == 0) {
+            return false;
+        }
         bool ret = initiator_sockets[id]->get_direct_mem_ptr(trans, dmi_data);
         SCP_DEBUG(()) << "return from get_direct_mem_ptr on initiator_socket_" << id << " "
                       << " RET: " << std::boolalpha << ret << " " << scp::scp_txn_tostring(trans)
@@ -647,8 +673,10 @@ private:
     {
         SCP_DEBUG(()) << " " << name() << " invalidate_direct_mem_ptr "
                       << " start address 0x" << std::hex << start << " end address 0x" << std::hex << end;
-        for (int i = 0; i < target_sockets.size(); i++) {
-            target_sockets[i]->invalidate_direct_mem_ptr(start, end);
+        for (size_t i = 0; i < target_sockets.size(); i++) {
+            if (target_sockets[i].size() > 0) {
+                target_sockets[i]->invalidate_direct_mem_ptr(start, end);
+            }
         }
     }
 
@@ -656,6 +684,10 @@ private:
     {
         SCP_DEBUG(()) << "calling handle_signal on initiator_signal_socket_" << id << " value: " << std::boolalpha
                       << value;
+        if (id < 0 || static_cast<size_t>(id) >= initiator_signal_sockets.size() ||
+            initiator_signal_sockets[id].size() == 0) {
+            return;
+        }
         initiator_signal_sockets[id]->write(value);
     }
 
@@ -811,11 +843,14 @@ private:
             return false;
         }
         r.to_tlm(dmi_data);
+        if (dmi_data.is_none_allowed() || dmi_data.get_dmi_ptr() == nullptr) {
+            return false;
+        }
 #ifdef DMICACHE
         assert(m_dmi_cache.count(dmi_data.get_start_address()) == 0);
         m_dmi_cache[dmi_data.get_start_address()] = dmi_data;
 #endif
-        return !(dmi_data.is_none_allowed());
+        return true;
     }
 
     tlm_dmi_rpc get_direct_mem_ptr_rpc(int id, tlm_generic_payload_rpc t)
@@ -841,6 +876,7 @@ private:
     {
         if (is_local_mode()) {
             m_container->fw_invalidate_direct_mem_ptr(start, end);
+            return;
         }
         SCP_DEBUG(()) << " " << name() << " invalidate_direct_mem_ptr "
                       << " start address 0x" << std::hex << start << " end address 0x" << std::hex << end;
@@ -853,8 +889,10 @@ private:
 #ifdef DMICACHE
         cache_clean(start, end);
 #endif
-        for (int i = 0; i < target_sockets.size(); i++) {
-            target_sockets[i]->invalidate_direct_mem_ptr(start, end);
+        for (size_t i = 0; i < target_sockets.size(); i++) {
+            if (target_sockets[i].size() > 0) {
+                target_sockets[i]->invalidate_direct_mem_ptr(start, end);
+            }
         }
     }
 
@@ -900,6 +938,7 @@ private:
         std::string parent = std::string(modname).substr(0, modname.find_last_of("."));
 
         for (auto p : db) {
+            if (p.first.empty()) continue;
             std::string parname;
             if (p.first[0] == '$') {
                 parname = parent + "." + p.first.substr(1);
@@ -1261,7 +1300,7 @@ public:
             std::lock_guard<std::mutex> scs_lg(sc_status_mut);
             is_sc_status_set.notify_one();
         }
-        btspt_waiter->stop();
+        if (btspt_waiter) btspt_waiter->stop();
         if (server) {
             server->close_sessions();
             server->stop();

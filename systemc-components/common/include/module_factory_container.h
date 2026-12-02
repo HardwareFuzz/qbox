@@ -1157,6 +1157,10 @@ public:
     void fw_b_transport(int id, tlm::tlm_generic_payload& trans, sc_core::sc_time& delay) override
     {
         SCP_DEBUG(()) << "calling b_transport on initiator_socket_" << id << " " << scp::scp_txn_tostring(trans);
+        if (id < 0 || static_cast<size_t>(id) >= initiator_sockets.size() || initiator_sockets[id].size() == 0) {
+            trans.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+            return;
+        }
         initiator_sockets[id]->b_transport(trans, delay);
         SCP_DEBUG(()) << "return from b_transport on initiator_socket_" << id << " " << scp::scp_txn_tostring(trans);
     }
@@ -1164,6 +1168,10 @@ public:
     unsigned int fw_transport_dbg(int id, tlm::tlm_generic_payload& trans) override
     {
         SCP_DEBUG(()) << "calling transport_dbg on initiator_socket_" << id << " " << scp::scp_txn_tostring(trans);
+        if (id < 0 || static_cast<size_t>(id) >= initiator_sockets.size() || initiator_sockets[id].size() == 0) {
+            trans.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+            return 0;
+        }
         unsigned int ret = initiator_sockets[id]->transport_dbg(trans);
         SCP_DEBUG(()) << "return from transport_dbg on initiator_socket_" << id << " " << scp::scp_txn_tostring(trans);
         return ret;
@@ -1172,6 +1180,9 @@ public:
     bool fw_get_direct_mem_ptr(int id, tlm::tlm_generic_payload& trans, tlm::tlm_dmi& dmi_data) override
     {
         SCP_DEBUG(()) << "calling get_direct_mem_ptr on initiator_socket_" << id << " " << scp::scp_txn_tostring(trans);
+        if (id < 0 || static_cast<size_t>(id) >= initiator_sockets.size() || initiator_sockets[id].size() == 0) {
+            return false;
+        }
         bool ret = initiator_sockets[id]->get_direct_mem_ptr(trans, dmi_data);
         SCP_DEBUG(()) << "return from get_direct_mem_ptr on initiator_socket_" << id << " "
                       << " RET: " << std::boolalpha << ret << " " << scp::scp_txn_tostring(trans)
@@ -1185,7 +1196,9 @@ public:
         SCP_DEBUG(()) << " " << name() << " invalidate_direct_mem_ptr " << " start address 0x" << std::hex << start
                       << " end address 0x" << std::hex << end;
         for (size_t i = 0; i < target_sockets.size(); i++) {
-            target_sockets[i]->invalidate_direct_mem_ptr(start, end);
+            if (target_sockets[i].size() > 0) {
+                target_sockets[i]->invalidate_direct_mem_ptr(start, end);
+            }
         }
     }
 
@@ -1193,6 +1206,10 @@ public:
     {
         SCP_DEBUG(()) << "calling handle_signal on initiator_signal_socket_" << id << " value: " << std::boolalpha
                       << value;
+        if (id < 0 || static_cast<size_t>(id) >= initiator_signal_sockets.size() ||
+            initiator_signal_sockets[id].size() == 0) {
+            return;
+        }
         initiator_signal_sockets[id]->write(value);
     }
 
