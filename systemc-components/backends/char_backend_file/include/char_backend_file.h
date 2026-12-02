@@ -61,6 +61,7 @@ public:
 
         SC_THREAD(rcv_thread);
         sensitive << update_event;
+        dont_initialize();
 
         socket.register_b_transport(this, &char_backend_file::writefn);
     }
@@ -69,22 +70,29 @@ public:
         if (!p_read_file.get_value().empty()) {
             r_file = fopen(p_read_file.get_value().c_str(), "r");
 
-            if (r_file == NULL) SCP_ERR(()) << "Error opening the input file " << p_read_file.get_value() << ".\n";
-            update_event.notify(sc_core::SC_ZERO_TIME);
+            if (r_file == NULL) {
+                SCP_ERR(()) << "Error opening the input file " << p_read_file.get_value() << ".\n";
+            } else {
+                update_event.notify(sc_core::SC_ZERO_TIME);
+            }
         }
 
         if (!p_write_file.get_value().empty()) {
             w_file = fopen(p_write_file.get_value().c_str(), "w");
 
-            if (w_file == NULL) SCP_ERR(()) << "Error opening the output file " << p_write_file.get_value() << ".\n";
-
-            socket.can_receive_any();
+            if (w_file == NULL) {
+                SCP_ERR(()) << "Error opening the output file " << p_write_file.get_value() << ".\n";
+            } else {
+                socket.can_receive_any();
+            }
         }
     }
     void end_of_elaboration() {}
 
     void rcv_thread()
     {
+        if (r_file == nullptr) return;
+
         if (p_baudrate.get_value() == 0)
             delay = 0;
         else
@@ -101,6 +109,8 @@ public:
 
     void writefn(tlm::tlm_generic_payload& txn, sc_core::sc_time& t)
     {
+        if (w_file == nullptr) return;
+
         uint8_t* data = txn.get_data_ptr();
         for (int i = 0; i < txn.get_streaming_width(); i++) {
             size_t ret = fwrite(&data[i], sizeof(uint8_t), 1, w_file);
