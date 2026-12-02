@@ -80,6 +80,7 @@ private:
         } else {
             byt = nullptr;
         }
+        unsigned char* byt_ptr = byt.get();
         unsigned int bel_remaining_len = bel;
         uint64_t remaining_len = len;
         uint64_t current_block_len = 0;
@@ -101,9 +102,9 @@ private:
                                   << " bytes starting from: 0x" << std::hex << addr
                                   << ", cache block used starts at: 0x" << std::hex << start_addr << " and ends at: 0x"
                                   << std::hex << end_addr;
-                    if (byt) {
+                    if (byt_ptr) {
                         for (unsigned int i = 0; i < iter_len; i++) {
-                            if (byt[i % bel] == TLM_BYTE_ENABLED) {
+                            if (byt_ptr[i % bel_remaining_len] == TLM_BYTE_ENABLED) {
                                 dmi_ptr[(addr - start_addr) + i] = trans_data_ptr[i];
                             }
                         }
@@ -117,9 +118,9 @@ private:
                                   << " bytes starting from: 0x" << std::hex << addr
                                   << ", cache block used starts at: 0x" << std::hex << start_addr << " and ends at: 0x"
                                   << std::hex << end_addr;
-                    if (byt) {
+                    if (byt_ptr) {
                         for (unsigned int i = 0; i < iter_len; i++) {
-                            if (byt[i % bel] == TLM_BYTE_ENABLED) {
+                            if (byt_ptr[i % bel_remaining_len] == TLM_BYTE_ENABLED) {
                                 trans_data_ptr[i] = dmi_ptr[(addr - start_addr) + i];
                             }
                         }
@@ -136,8 +137,7 @@ private:
                 addr += iter_len;
                 trans_data_ptr += iter_len;
                 len = remaining_len;
-                unsigned char* mutated_byt = byt.get();
-                update_byte_enable(trans, &mutated_byt, &bel_remaining_len, iter_len);
+                update_byte_enable(trans, &byt_ptr, &bel_remaining_len, iter_len);
                 if (remaining_len == 0) {
                     trans.set_dmi_allowed(true);
                     trans.set_response_status(tlm::TLM_OK_RESPONSE);
@@ -154,7 +154,7 @@ private:
                     t_trans.set_data_length(len);
                     t_trans.set_data_ptr(trans_data_ptr);
                     t_trans.set_byte_enable_length(bel_remaining_len);
-                    t_trans.set_byte_enable_ptr(byt.get());
+                    t_trans.set_byte_enable_ptr(byt_ptr);
                 }
                 bool dmi_ptr_valid = initiator_sockets[id]->get_direct_mem_ptr((is_cache_used ? t_trans : trans),
                                                                                t_dmi_data);
@@ -222,7 +222,7 @@ private:
 
         if (trans_bel >= trans_dl) {
             *byt += iter_len;
-            *bel_remaining_len = trans_bel - iter_len;
+            *bel_remaining_len = (*bel_remaining_len > iter_len) ? (*bel_remaining_len - iter_len) : 0;
         } else if (trans_bel < trans_dl) {
             if (!(iter_len % trans_bel)) return; // nothing to do if the iter_len == (n * trans_bel)
             std::rotate(*byt, *byt + (iter_len % trans_bel),
