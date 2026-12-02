@@ -262,6 +262,34 @@ protected:
         }
     }
 
+    bool instance_has_smp() const
+    {
+        const std::vector<char*>& args = m_inst.get_qemu_args();
+
+        for (size_t i = 0; i < args.size(); i++) {
+            if (std::strcmp(args[i], "-smp") == 0 || std::strcmp(args[i], "--smp") == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void push_smp_args()
+    {
+        if (instance_has_smp()) {
+            return;
+        }
+        size_t num_cpus = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_lock);
+            num_cpus = devices.size();
+        }
+        if (num_cpus > 1) {
+            std::string smp_arg = std::to_string(num_cpus);
+            m_inst.push_qemu_arg({ "-smp", smp_arg.c_str() });
+        }
+    }
+
     void push_accelerator_args()
     {
         m_inst.push_qemu_arg("-accel");
@@ -495,6 +523,7 @@ public:
 
         push_accelerator_args();
         push_icount_mode_args();
+        push_smp_args();
 
         if (m_display_argument.empty()) {
             m_inst.push_qemu_arg({
