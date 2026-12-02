@@ -1428,11 +1428,15 @@ void smmuv3<BUSWIDTH>::before_end_of_elaboration()
         }
     });
 
-    EVENTQ_CONS_P1.post_write(
-        [this](tlm::tlm_generic_payload&, sc_core::sc_time&) { EVENTQ_CONS = static_cast<uint32_t>(EVENTQ_CONS_P1); });
+    EVENTQ_CONS_P1.post_write([this](tlm::tlm_generic_payload&, sc_core::sc_time&) {
+        EVENTQ_CONS = static_cast<uint32_t>(EVENTQ_CONS_P1);
+        update_irq_levels();
+    });
 
-    PRIQ_CONS_P1.post_write(
-        [this](tlm::tlm_generic_payload&, sc_core::sc_time&) { PRIQ_CONS = static_cast<uint32_t>(PRIQ_CONS_P1); });
+    PRIQ_CONS_P1.post_write([this](tlm::tlm_generic_payload&, sc_core::sc_time&) {
+        PRIQ_CONS = static_cast<uint32_t>(PRIQ_CONS_P1);
+        update_irq_levels();
+    });
 
     CMDQ_PROD_P1.pre_read(
         [this](tlm::tlm_generic_payload&, sc_core::sc_time&) { CMDQ_PROD_P1 = static_cast<uint32_t>(CMDQ_PROD); });
