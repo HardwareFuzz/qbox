@@ -60,14 +60,10 @@ public:
             SCP_DEBUG(())
             ("IPC_INTERRUPT was written to with value: {:x}) ", IPC_INTERRUPT[0]);
             uint32_t irq = CDSP_IPC;
-            if (irq & 0x1) {
-                cdsp_ipc[0]->write(1);
-            }
-            if (irq & 0x2) {
-                cdsp_ipc[1]->write(1);
-            }
-            if (irq & 0x4) {
-                cdsp_ipc[2]->write(1);
+            for (int i = 0; i < NUM_INTS; i++) {
+                if (cdsp_ipc[i].size() > 0) {
+                    cdsp_ipc[i]->write((irq & (1u << i)) != 0);
+                }
             }
         });
     }

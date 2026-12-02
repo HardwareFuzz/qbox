@@ -41,6 +41,11 @@ apss_hm_apss_shared_apss_intu::apss_hm_apss_shared_apss_intu(sc_core::sc_module_
     reset.register_value_changed_cb([&](bool value) {
         if (value) {
             SCP_WARN(()) << "Reset";
+            for (int i = 0; i < NUM_INTS; i++) {
+                if (cdsp_ipc[i].size() > 0) {
+                    cdsp_ipc[i]->write(false);
+                }
+            }
         }
         M.reset(value);
     });
