@@ -29,22 +29,20 @@ static zip_int64_t zip_read_into(zip_t* z_archive, const std::string& archive_na
     zip_file_t* fd = zip_fopen(z_archive, z_stat.name, ZIP_FL_NOCASE);
     if (!fd) SCP_FATAL("zip_loader") << "Can't open file: " << z_stat.name << " in zip archive: " << archive_name;
 
-    zip_int64_t used_file_data_len = 0;
-    if (file_data_len == 0)
-        used_file_data_len = z_stat.size;
-    else if ((file_offset < z_stat.size) && ((file_data_len + file_offset) > z_stat.size))
-        used_file_data_len = z_stat.size - file_offset;
-    else if (file_offset > z_stat.size)
+    if (file_offset > z_stat.size)
         SCP_FATAL("zip_loader") << "file offset (" << file_offset << ") is bigger than the size (" << z_stat.size
                                 << ") of " << z_stat.name << " in zip archive: " << archive_name;
-    else
-        used_file_data_len = file_data_len;
+
+    const uint64_t avail = z_stat.size - file_offset;
+    const zip_int64_t used_file_data_len =
+        (file_data_len == 0 || file_data_len > avail) ? static_cast<zip_int64_t>(avail)
+                                                      : static_cast<zip_int64_t>(file_data_len);
 
     uint8_t* ptr = data.data();
     zip_int64_t rem = z_stat.size;
     while (rem > 0) {
         zip_int64_t read_bytes = zip_fread(fd, ptr, rem);
-        if (read_bytes < 0) {
+        if (read_bytes <= 0) {
             SCP_FATAL("zip_loader") << "Can't read from " << z_stat.name << " in zip archive: " << archive_name;
         }
         ptr += read_bytes;
