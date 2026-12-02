@@ -31,15 +31,30 @@ protected:
 
         if (txn.get_streaming_width() < len) {
             SCP_ERR(SCMOD) << "not supported.";
+            txn.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
+            return;
+        }
+        if (ptr == nullptr || len == 0 || len > sizeof(uint32_t)) {
+            txn.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
+            return;
+        }
+        if (addr >= (sizeof(regs) / sizeof(regs[0]))) {
+            txn.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+            return;
         }
 
         switch (txn.get_command()) {
-        case tlm::TLM_READ_COMMAND:
-            *(uint32_t*)ptr = regs[addr];
+        case tlm::TLM_READ_COMMAND: {
+            uint32_t val = regs[addr];
+            std::memcpy(ptr, &val, len);
             break;
-        case tlm::TLM_WRITE_COMMAND:
-            regs[addr] = (*(uint32_t*)ptr);
+        }
+        case tlm::TLM_WRITE_COMMAND: {
+            uint32_t val = 0;
+            std::memcpy(&val, ptr, len);
+            regs[addr] = val;
             break;
+        }
         default:
             break;
         }

@@ -9,6 +9,7 @@
 #include <scp/report.h>
 #include <tlm_utils/simple_target_socket.h>
 
+#include <cstring>
 #include <fstream>
 #include <systemc>
 #include <tlm>
@@ -43,6 +44,16 @@ protected:
 
         if (txn.get_streaming_width() < len) {
             SCP_ERR(SCMOD) << "not supported.";
+            txn.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
+            return;
+        }
+        if (ptr == nullptr || len == 0 || len > sizeof(uint32_t)) {
+            txn.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
+            return;
+        }
+        if (addr >= (sizeof(regs) / sizeof(regs[0]))) {
+            txn.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+            return;
         }
 
         /* Boot firmware leaves the Q6 Lucid-Evo PLL locked and enabled. */
@@ -50,11 +61,15 @@ protected:
         regs[0x4000] = 0;
 
         switch (txn.get_command()) {
-        case tlm::TLM_READ_COMMAND:
-            *(uint32_t*)ptr = regs[addr];
+        case tlm::TLM_READ_COMMAND: {
+            uint32_t val = regs[addr];
+            std::memcpy(ptr, &val, len);
             break;
-        case tlm::TLM_WRITE_COMMAND:
-            regs[addr] = (*(uint32_t*)ptr);
+        }
+        case tlm::TLM_WRITE_COMMAND: {
+            uint32_t val = 0;
+            std::memcpy(&val, ptr, len);
+            regs[addr] = val;
             if ((addr & 0xffff) == 0) {
                 /* Model the Lucid-Evo asynchronous latch handshake. */
                 if (regs[0] & 0x4000) {
@@ -85,6 +100,7 @@ protected:
                 }
             }
             break;
+        }
         default:
             break;
         }
