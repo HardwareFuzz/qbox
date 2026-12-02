@@ -252,7 +252,7 @@ void monitor<BUSWIDTH>::init_monitor()
             std::string ret =
                 "API:\n/sc_time\n/pause\n/continue\n/reset\n/object/\n//object/<str>\n/mcips_plugin_status\n/"
                 "qk_status\n/sc_suspended\n/refresh_interval\n/"
-                "transport_dbg/<int>/<str>";
+                "transport_dbg/<uint>/<str>";
             return ret;
         }
     });
@@ -355,7 +355,7 @@ void monitor<BUSWIDTH>::init_monitor()
         r["refresh_interval_ms"] = p_refresh_interval_ms.get_value();
         return r;
     });
-    CROW_ROUTE(m_app, "/transport_dbg/<int>/<str>")
+    CROW_ROUTE(m_app, "/transport_dbg/<uint>/<str>")
     ([&](uint64 addr, std::string name) {
         crow::json::wvalue r;
 
@@ -368,7 +368,7 @@ void monitor<BUSWIDTH>::init_monitor()
         uint32_t data;
         tlm::tlm_generic_payload txn;
         txn.set_command(tlm::TLM_READ_COMMAND);
-        txn.set_address(0);
+        txn.set_address(addr);
         txn.set_data_ptr(reinterpret_cast<unsigned char*>(&data));
         txn.set_data_length(4);
         txn.set_streaming_width(4);
