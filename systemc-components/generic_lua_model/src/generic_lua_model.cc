@@ -133,8 +133,10 @@ void generic_lua_model::b_transport(tlm::tlm_generic_payload& trans, sc_core::sc
     /**
      * Forward b_transport
      */
-    trans.set_address(trans.get_address() + m_base_addr);
+    const sc_dt::uint64 orig_addr = trans.get_address();
+    trans.set_address(orig_addr + m_base_addr);
     m_initiator_socket->b_transport(trans, delay);
+    trans.set_address(orig_addr);
 }
 
 unsigned int generic_lua_model::transport_dbg(tlm::tlm_generic_payload& trans)
@@ -142,8 +144,11 @@ unsigned int generic_lua_model::transport_dbg(tlm::tlm_generic_payload& trans)
     /**
      * Forward transport_dbg
      */
-    trans.set_address(trans.get_address() + m_base_addr);
-    return m_initiator_socket->transport_dbg(trans);
+    const sc_dt::uint64 orig_addr = trans.get_address();
+    trans.set_address(orig_addr + m_base_addr);
+    const unsigned int ret = m_initiator_socket->transport_dbg(trans);
+    trans.set_address(orig_addr);
+    return ret;
 }
 
 bool generic_lua_model::get_direct_mem_ptr(tlm::tlm_generic_payload& trans, tlm::tlm_dmi& dmi_data)
@@ -178,7 +183,7 @@ void generic_lua_model::dispatch(const std::string& _name)
 
     auto children = gs::sc_cci_children(this->name());
     for (std::string s : children) {
-        if (s.rfind(".registers") == (s.size() - std::string(".registers").size())) {
+        if (s == "registers") {
             auto reg_children = gs::sc_cci_children(std::string(_name + ".registers").c_str());
             for (std::string rs : reg_children) {
                 std::string reg_name;
@@ -219,7 +224,7 @@ void generic_lua_model::dispatch(const std::string& _name)
                     }
                 }
             }
-        } else if (s.rfind(".signals") == (s.size() - std::string(".signals").size())) {
+        } else if (s == "signals") {
             auto sig_children = gs::sc_cci_children(std::string(_name + ".signals").c_str());
             for (std::string ss : sig_children) {
                 if (std::count_if(ss.begin(), ss.end(), [](unsigned char c) { return std::isdigit(c); })) {
@@ -289,7 +294,7 @@ void generic_lua_model::bind_register(register_info_t& regs_info)
         std::string reg_address_str = reg_target_socket_name + ".address";
         std::string reg_size_str = reg_target_socket_name + ".size";
         cci_set<uint64_t>(reg_address_str, regs_info.address);
-        cci_set<uint64_t>(reg_size_str, 1);
+        cci_set<uint64_t>(reg_size_str, sizeof(uint32_t));
         m_reg_router->initiator_socket.bind(*reg);
         m_reg_router->rename_last(reg_target_socket_name);
     }
@@ -387,11 +392,12 @@ void generic_lua_model::reg_action_cb(tlm::tlm_generic_payload& txn, sc_core::sc
                 return;
             }
         } else {
-            if (!txn.get_data_ptr()) {
+            if (!txn.get_data_ptr() || txn.get_data_length() == 0) {
                 SCP_FATAL(()) << "reg_action_cb: txn data is null for register: " << regs_info.reg_name << " !";
             }
-            uint32_t txn_val;
-            std::memcpy(&txn_val, txn.get_data_ptr(), sizeof(uint32_t));
+            uint32_t txn_val = 0;
+            const size_t copy_len = std::min<size_t>(txn.get_data_length(), sizeof(uint32_t));
+            std::memcpy(&txn_val, txn.get_data_ptr(), copy_len);
             if (txn_val != regs_info.if_val) {
                 return;
             }
@@ -508,8 +514,8 @@ void generic_lua_model::start_of_simulation()
             if (reg_info.is_default_value_set) {
                 reg_info.reg_ptr->set_mask(DEFAULT_REG_MASK);
                 *(reg_info.reg_ptr) = reg_info.default_value;
-                reg_info.reg_ptr->set_mask(reg_info.reg_mask);
             }
+            reg_info.reg_ptr->set_mask(reg_info.reg_mask);
         }
     }
     if (!m_start_of_sim_ts_ns.empty()) {
