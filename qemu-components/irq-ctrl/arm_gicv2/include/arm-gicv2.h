@@ -9,6 +9,8 @@
 #ifndef _LIBQBOX_COMPONENTS_IRQ_CTRL_ARM_GICV2_H
 #define _LIBQBOX_COMPONENTS_IRQ_CTRL_ARM_GICV2_H
 
+#include <memory>
+
 #include <systemc>
 #include <cci_configuration>
 
@@ -60,6 +62,7 @@ public:
 
     void end_of_elaboration()
     {
+        QemuDevice::set_sysbus_as_parent_bus();
         QemuDevice::end_of_elaboration();
 
         qemu::SysBusDevice sbd(m_dev);
@@ -94,7 +97,7 @@ public:
     QemuTargetSocket<> cpu_iface;
     QemuTargetSocket<> virt_iface;
     QemuTargetSocket<> vcpu_iface;
-    QemuTargetSocket<>::TlmTargetSocket v2m_iface;
+    std::unique_ptr<QemuTargetSocket<>::TlmTargetSocket> v2m_iface;
 
     /* Shared peripheral interrupts: sized with the p_num_spi parameter */
     sc_core::sc_vector<QemuTargetSignalSocket> spi_in;
@@ -134,7 +137,6 @@ public:
         , cpu_iface("cpu_iface", inst)
         , virt_iface("virt_iface", inst)
         , vcpu_iface("vcpu_iface", inst)
-        , v2m_iface("v2m_iface")
         , spi_in("spi_in", p_num_spi)
         , ppi_in("ppi_in_cpu", p_num_cpu,
                  [](const char* n, size_t i) { return new sc_core::sc_vector<QemuTargetSignalSocket>(n, NUM_PPI); })
@@ -146,9 +148,10 @@ public:
     {
         if (p_has_msi_support) {
             m_gicv2m = new arm_gicv2m("v2m", inst);
+            v2m_iface = std::make_unique<QemuTargetSocket<>::TlmTargetSocket>("v2m_iface");
 
             // Hierarchical bind our v2m_iface to our child interface
-            v2m_iface.bind(m_gicv2m->iface);
+            v2m_iface->bind(m_gicv2m->iface);
 
             // Connect spis
             unsigned int v2m_num_spis = m_gicv2m->get_num_spis();
@@ -164,6 +167,7 @@ public:
 
     ~arm_gicv2()
     {
+        v2m_iface.reset();
         if (m_gicv2m) {
             delete m_gicv2m;
         }
