@@ -19,6 +19,7 @@
 #include <module_factory_registery.h>
 #include <tlm_sockets_buswidth.h>
 #include <map>
+#include <vector>
 #include <string>
 #include <memory>
 #include <cstring>
@@ -32,7 +33,7 @@ class dmi_converter : public sc_core::sc_module
 
 public:
     using MOD = dmi_converter<BUSWIDTH>;
-    using tlm_initiator_socket_t = tlm_utils::simple_initiator_socket_b<MOD, BUSWIDTH, tlm::tlm_base_protocol_types,
+    using tlm_initiator_socket_t = tlm_utils::simple_initiator_socket_tagged_b<MOD, BUSWIDTH, tlm::tlm_base_protocol_types,
                                                                         sc_core::SC_ZERO_OR_MORE_BOUND>;
     using tlm_target_socket_t = tlm_utils::simple_target_socket_tagged_b<MOD, BUSWIDTH, tlm::tlm_base_protocol_types,
                                                                          sc_core::SC_ZERO_OR_MORE_BOUND>;
@@ -49,6 +50,7 @@ public:
         , p_tlm_ports_num("dmic_tlm_ports_num", 1, "number of tlm ports")
     {
         SCP_DEBUG(()) << "dmi_converter constructor";
+        m_dmi_caches.resize(p_tlm_ports_num.get_value());
         initiator_sockets.init(p_tlm_ports_num.get_value(),
                                [this](const char* n, int i) { return new tlm_initiator_socket_t(n); });
         target_sockets.init(p_tlm_ports_num.get_value(),
@@ -57,7 +59,7 @@ public:
             target_sockets[i].register_b_transport(this, &dmi_converter::b_transport, i);
             target_sockets[i].register_transport_dbg(this, &dmi_converter::transport_dbg, i);
             target_sockets[i].register_get_direct_mem_ptr(this, &dmi_converter::get_direct_mem_ptr, i);
-            initiator_sockets[i].register_invalidate_direct_mem_ptr(this, &dmi_converter::invalidate_direct_mem_ptr);
+            initiator_sockets[i].register_invalidate_direct_mem_ptr(this, &dmi_converter::invalidate_direct_mem_ptr, i);
         }
     }
 
@@ -86,7 +88,7 @@ private:
         tlm::tlm_dmi* dmi_data;
         bool is_cache_used = false;
         while (remaining_len) {
-            dmi_data = in_cache(addr);
+            dmi_data = in_cache(id, addr);
             if (dmi_data && is_dmi_access_type_granted(*dmi_data, cmd)) {
                 sc_dt::uint64 start_addr = dmi_data->get_start_address();
                 sc_dt::uint64 end_addr = dmi_data->get_end_address();
@@ -164,7 +166,7 @@ private:
                                      "0x"
                                   << std::hex << t_dmi_data.get_start_address() << " granted end addr: 0x" << std::hex
                                   << t_dmi_data.get_end_address();
-                    m_dmi_cache[t_dmi_data.get_start_address()] = t_dmi_data;
+                    m_dmi_caches[id][t_dmi_data.get_start_address()] = t_dmi_data;
                 } else {
                     initiator_sockets[id]->b_transport((is_cache_used ? t_trans : trans), delay);
                     SCP_DEBUG(()) << get_access_type_str(cmd)
@@ -190,26 +192,24 @@ private:
     {
         SCP_DEBUG(()) << "DMI to " << trans.get_address() << " range " << std::hex << dmi_data.get_start_address()
                       << " - " << std::hex << dmi_data.get_end_address();
-        auto c_dmi_data = in_cache(trans.get_address());
+        auto c_dmi_data = in_cache(id, trans.get_address());
         if (c_dmi_data) {
             dmi_data = *c_dmi_data;
             return !(dmi_data.is_none_allowed());
         } else {
             auto dmi_ptr_valid = initiator_sockets[id]->get_direct_mem_ptr(trans, dmi_data);
-            if (dmi_ptr_valid) m_dmi_cache[dmi_data.get_start_address()] = dmi_data;
+            if (dmi_ptr_valid) m_dmi_caches[id][dmi_data.get_start_address()] = dmi_data;
             return dmi_ptr_valid;
         }
     }
 
-    void invalidate_direct_mem_ptr(sc_dt::uint64 start, sc_dt::uint64 end)
+    void invalidate_direct_mem_ptr(int id, sc_dt::uint64 start, sc_dt::uint64 end)
     {
-        SCP_DEBUG(()) << " invalidate_direct_mem_ptr "
+        SCP_DEBUG(()) << " invalidate_direct_mem_ptr port " << id
                       << " start address 0x" << std::hex << start << " end address 0x" << std::hex << end;
 
-        cache_clean(start, end);
-        for (int i = 0; i < target_sockets.size(); i++) {
-            target_sockets[i]->invalidate_direct_mem_ptr(start, end);
-        }
+        cache_clean(id, start, end);
+        target_sockets[id]->invalidate_direct_mem_ptr(start, end);
     }
 
     void update_byte_enable(tlm::tlm_generic_payload& trans, unsigned char** byt, unsigned int* bel_remaining_len,
@@ -263,11 +263,12 @@ private:
         return ret_str;
     }
 
-    tlm::tlm_dmi* in_cache(uint64_t address)
+    tlm::tlm_dmi* in_cache(int id, uint64_t address)
     {
-        if (m_dmi_cache.size() > 0) {
-            auto it = m_dmi_cache.upper_bound(address);
-            if (it != m_dmi_cache.begin()) {
+        auto& cache = m_dmi_caches[id];
+        if (cache.size() > 0) {
+            auto it = cache.upper_bound(address);
+            if (it != cache.begin()) {
                 it = std::prev(it);
                 if ((address >= it->second.get_start_address()) && (address <= it->second.get_end_address())) {
                     return &(it->second);
@@ -276,11 +277,12 @@ private:
         }
         return nullptr;
     }
-    void cache_clean(uint64_t start, uint64_t end)
+    void cache_clean(int id, uint64_t start, uint64_t end)
     {
-        auto it = m_dmi_cache.upper_bound(start);
+        auto& cache = m_dmi_caches[id];
+        auto it = cache.upper_bound(start);
 
-        if (it != m_dmi_cache.begin()) {
+        if (it != cache.begin()) {
             /*
              * Start with the preceding region, as it may already cross the
              * range we must invalidate.
@@ -288,7 +290,7 @@ private:
             it--;
         }
 
-        while (it != m_dmi_cache.end()) {
+        while (it != cache.end()) {
             tlm::tlm_dmi& r = it->second;
 
             if (r.get_start_address() > end) {
@@ -301,12 +303,12 @@ private:
                 it++;
                 continue;
             }
-            it = m_dmi_cache.erase(it);
+            it = cache.erase(it);
         }
     }
 
 private:
-    std::map<uint64_t, tlm::tlm_dmi> m_dmi_cache;
+    std::vector<std::map<uint64_t, tlm::tlm_dmi>> m_dmi_caches;
 };
 } // namespace gs
 
