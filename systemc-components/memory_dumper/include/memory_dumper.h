@@ -78,6 +78,10 @@ protected:
             std::string fname = fnamestr.str();
 
             FILE* out = fopen(fname.c_str(), "wb");
+            if (!out) {
+                SCP_WARN(SCMOD) << "unable to open dump file " << fname;
+                continue;
+            }
 
             uint8_t data[LINESIZE];
             for (uint64_t offset = 0; offset < size;) {
@@ -85,26 +89,36 @@ protected:
                 if (offset + rsize >= size) {
                     rsize = size - offset;
                 }
+                uint64_t cur_addr = addr + offset;
                 trans.set_command(tlm::TLM_READ_COMMAND);
-                trans.set_address(addr + offset);
+                trans.set_address(cur_addr);
                 trans.set_data_ptr(data);
                 trans.set_data_length(rsize);
                 trans.set_streaming_width(rsize);
                 trans.set_byte_enable_length(0);
                 tlm::tlm_dmi dmi;
-                if (!initiator_socket->get_direct_mem_ptr(trans, dmi)) {
-                    std::stringstream info;
-                    SCP_WARN(SCMOD) << "loading data (no DMI) from memory @ "
-                                    << "0x" << std::hex << addr + offset;
-                    break;
+                if (initiator_socket->get_direct_mem_ptr(trans, dmi) && cur_addr >= dmi.get_start_address() &&
+                    cur_addr <= dmi.get_end_address()) {
+                    uint64_t dmi_off = cur_addr - dmi.get_start_address();
+                    uint64_t avail = (dmi.get_end_address() - cur_addr) + 1;
+                    uint64_t chunk = (avail < (size - offset)) ? avail : (size - offset);
+                    uint8_t* ptr = dmi.get_dmi_ptr() + dmi_off;
+                    if (fwrite(ptr, chunk, 1, out) != 1) {
+                        SCP_WARN(SCMOD) << "saving data to file " << fname;
+                    }
+                    offset += chunk;
+                } else {
+                    unsigned int n = initiator_socket->transport_dbg(trans);
+                    if (n == 0) {
+                        SCP_WARN(SCMOD) << "loading data (no DMI/debug) from memory @ "
+                                        << "0x" << std::hex << cur_addr;
+                        break;
+                    }
+                    if (fwrite(data, n, 1, out) != 1) {
+                        SCP_WARN(SCMOD) << "saving data to file " << fname;
+                    }
+                    offset += n;
                 }
-                uint64_t size = (dmi.get_end_address() - dmi.get_start_address()) + 1;
-                uint8_t* ptr = dmi.get_dmi_ptr();
-
-                if (fwrite(ptr, size, 1, out) != 1) {
-                    SCP_WARN(SCMOD) << "saving data to file " << fname;
-                }
-                offset += size;
             }
             fclose(out);
         }
@@ -115,7 +129,7 @@ protected:
         unsigned int len = txn.get_data_length();
         unsigned char* ptr = txn.get_data_ptr();
         sc_dt::uint64 addr = txn.get_address();
-        if (addr == 0x0) {
+        if (addr == 0x0 && txn.get_command() == tlm::TLM_WRITE_COMMAND) {
             dump();
         }
         txn.set_response_status(tlm::TLM_OK_RESPONSE);
@@ -133,7 +147,9 @@ public:
         , target_socket("target_socket")
     {
         SCP_DEBUG(SCMOD) << "MemoryDumper constructor";
-        p_dump.register_post_write_callback([this](auto ev) { this->dump(); });
+        p_dump.register_post_write_callback([this](auto ev) {
+            if (ev.new_value) this->dump();
+        });
         target_socket.register_b_transport(this, &memory_dumper::b_transport);
     }
 
