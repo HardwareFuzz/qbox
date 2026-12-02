@@ -49,7 +49,7 @@ class qmp : public sc_core::sc_module
     SCP_LOGGER();
 
     gs::biflow_socket_multi<qmp> qmp_socket;
-    socket_t m_sockfd = INVALID_SOCK;
+    std::atomic<socket_t> m_sockfd{ INVALID_SOCK };
 
     std::string buffer = "";
     std::thread reader_thread;
@@ -78,11 +78,14 @@ public:
         if (p_qmp_str.get_value().empty()) {
             SCP_FATAL(())("qmp options string is empty!");
         }
-        if (p_qmp_str.get_value().find("unix") != std::string::npos) {
-            auto first = p_qmp_str.get_value().find(":") + 1;
-            auto last = p_qmp_str.get_value().find(",");
-            socket_path = p_qmp_str.get_value().substr(first, last - first);
-            //            unlink(socket_path.c_str());
+        const std::string qmp_str = p_qmp_str.get_value();
+        if (qmp_str.find("unix") != std::string::npos) {
+            auto colon = qmp_str.find(":");
+            if (colon != std::string::npos) {
+                auto first = colon + 1;
+                auto last = qmp_str.find(",", first);
+                socket_path = (last == std::string::npos) ? qmp_str.substr(first) : qmp_str.substr(first, last - first);
+            }
         }
         // https://qemu-project.gitlab.io/qemu/interop/qemu-qmp-ref.html
         if (p_monitor) {
@@ -99,42 +102,55 @@ public:
     void b_transport(tlm::tlm_generic_payload& txn, sc_core::sc_time& delay)
     {
         char* data = (char*)txn.get_data_ptr();
-        int length = txn.get_data_length();
+        size_t length = txn.get_data_length();
+        if (length == 0) {
+            txn.set_response_status(tlm::TLM_OK_RESPONSE);
+            return;
+        }
+        if (data == nullptr) {
+            txn.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
+            return;
+        }
 
         /* collect the string in a buffer, till we see a newline, at which point, if it starts with a brace, send it as
          * is, otherwise wrap it as a human monitor command */
-        buffer = buffer + std::string(data, length);
+        buffer.append(data, length);
         if (data[length - 1] == '\n' || data[length - 1] == '\r') {
             if (!p_monitor) {
                 buffer.erase(
                     std::remove_if(buffer.begin(), buffer.end(), [](char c) { return c == '\r' || c == '\n'; }),
                     buffer.end());
-                if (buffer[0] != '{') {
+                if (!buffer.empty() && buffer[0] != '{') {
                     SCP_WARN(())
                     ("Wrapping raw HMP command {} on QMP interface, consider selecting monitor mode", buffer);
-                    buffer = R"("{ "execute": "human-monitor-command", "arguments": { "command-line": ")" + buffer +
-                             R"(" } }")";
+                    buffer = R"({ "execute": "human-monitor-command", "arguments": { "command-line": ")" + buffer +
+                             R"(" } })";
                 }
             }
-            if (m_sockfd != INVALID_SOCK) {
-                send(m_sockfd, buffer.c_str(), (int)buffer.length(), 0);
+            socket_t fd = m_sockfd.load();
+            if (!buffer.empty() && fd != INVALID_SOCK) {
+                send(fd, buffer.c_str(), (int)buffer.length(), 0);
             }
             buffer = "";
         }
         /* echo for the user */
         if (p_monitor) {
-            for (int i = 0; i < txn.get_data_length(); i++) {
+            for (size_t i = 0; i < length; i++) {
                 qmp_socket.enqueue(txn.get_data_ptr()[i]);
             }
         }
+        txn.set_response_status(tlm::TLM_OK_RESPONSE);
     }
 
     void start_of_simulation()
     {
         reader_thread = std::thread([this]() {
             connect_to_qmp_usocket();
+            if (m_sockfd.load() == INVALID_SOCK) {
+                return;
+            }
             struct pollfd qmp_poll;
-            qmp_poll.fd = m_sockfd;
+            qmp_poll.fd = m_sockfd.load();
             qmp_poll.events = POLLIN;
             int ret;
             while (!stop_running) {
@@ -148,18 +164,20 @@ public:
                 }
             }
 
-            if (m_sockfd != INVALID_SOCK) {
-                CLOSE_SOCKET(m_sockfd);
+            socket_t fd = m_sockfd.exchange(INVALID_SOCK);
+            if (fd != INVALID_SOCK) {
+                CLOSE_SOCKET(fd);
             }
-            m_sockfd = INVALID_SOCK;
         });
     }
 
     bool qmp_recv()
     {
         char buffer[QMP_RECV_BUFFER_LEN];
-        int l = recv(m_sockfd, buffer, QMP_RECV_BUFFER_LEN, 0);
-        if (l < 0) return false;
+        socket_t fd = m_sockfd.load();
+        if (fd == INVALID_SOCK) return false;
+        int l = recv(fd, buffer, QMP_RECV_BUFFER_LEN, 0);
+        if (l <= 0) return false;
         for (int i = 0; i < l; i++) {
             qmp_socket.enqueue(buffer[i]);
         }
@@ -170,9 +188,10 @@ public:
     {
         SCP_INFO(())("Connecting QMP socket to unix socket {}", socket_path);
 
-        m_sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (m_sockfd == INVALID_SOCK) {
+        socket_t fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd == INVALID_SOCK) {
             SCP_ERR(())("Unable to connect to QMP socket");
+            return;
         }
 
         struct sockaddr_un addr;
@@ -180,13 +199,17 @@ public:
         addr.sun_family = AF_UNIX;
         strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1);
 
-        if (connect(m_sockfd, (struct sockaddr*)&addr, sizeof(struct sockaddr_un)) == -1) {
+        if (connect(fd, (struct sockaddr*)&addr, sizeof(struct sockaddr_un)) == -1) {
             SCP_ERR(())("Unable to connect to QMP socket");
+            CLOSE_SOCKET(fd);
+            return;
         }
+
+        m_sockfd.store(fd);
 
         if (!p_monitor) {
             std::string msg = R"({ "execute": "qmp_capabilities", "arguments": { "enable": ["oob"] } })";
-            if (send(m_sockfd, msg.c_str(), (int)msg.size(), 0) == -1) {
+            if (send(fd, msg.c_str(), (int)msg.size(), 0) == -1) {
                 SCP_ERR(())("Can't send initialization command");
             }
         }
