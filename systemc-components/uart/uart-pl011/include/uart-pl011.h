@@ -163,7 +163,7 @@ public:
                 *ptr = (uint8_t)pl011_read(addr);
                 break;
             case 2:
-                *ptr = (uint16_t)pl011_read(addr);
+                *(uint16_t*)ptr = (uint16_t)pl011_read(addr);
                 break;
             case 4:
                 *(uint32_t*)ptr = pl011_read(addr);
@@ -182,11 +182,8 @@ public:
 
     void pl011_update_sysc()
     {
-        uint32_t flags;
-        size_t i;
-
-        flags = s->int_level & s->int_enabled;
-        if (irqmask[0] & s->int_enabled) {
+        uint32_t flags = s->int_level & s->int_enabled;
+        if (irq.size() > 0) {
             irq->write((flags & irqmask[0]) != 0);
         }
     }
