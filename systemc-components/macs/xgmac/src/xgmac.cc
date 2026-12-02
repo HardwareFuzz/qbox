@@ -101,6 +101,7 @@ xgmac::xgmac(sc_module_name name)
     , mci_irq("mci_irq")
     , socket("socket")
     , m_dma("dma")
+    , m_stats()
     , m_regs()
     , m_tx_frame(9018u)
 {
@@ -138,19 +139,24 @@ ssize_t xgmac::eth_rx(const uint8_t* buf, size_t size)
         return -1;
     }
 
-    unicast = ~buf[0] & 0x1;
-    broadcast = memcmp(buf, sa_bcast, 6) == 0;
-    multicast = !unicast && !broadcast;
-    if (size < 12) {
+    if (buf == nullptr || size < 12) {
         m_regs[DMA_STATUS] |= DMA_STATUS_RI | DMA_STATUS_NIS;
         ret = -1;
         goto out;
     }
+    unicast = ~buf[0] & 0x1;
+    broadcast = memcmp(buf, sa_bcast, 6) == 0;
+    multicast = !unicast && !broadcast;
 
     xgmac_read_desc(&bd, 1);
     if ((bd.ctl_stat & 0x80000000) == 0) {
         m_regs[DMA_STATUS] |= DMA_STATUS_RU | DMA_STATUS_AIS;
         ret = size;
+        goto out;
+    }
+    if (size > (bd.buffer1_size & 0xfff)) {
+        m_regs[DMA_STATUS] |= DMA_STATUS_OVF | DMA_STATUS_AIS;
+        ret = -1;
         goto out;
     }
 
@@ -213,7 +219,8 @@ void xgmac::xgmac_enet_send()
 
     ptr = frame;
     frame_size = 0;
-    while (1) {
+    const int max_descs = 1024;
+    for (int desc_count = 0; desc_count < max_descs; ++desc_count) {
         xgmac_read_desc(&bd, 0);
         if ((bd.ctl_stat & 0x80000000) == 0) {
             /* Run out of descriptors to transmit.  */
@@ -222,19 +229,24 @@ void xgmac::xgmac_enet_send()
         len = (bd.buffer1_size & 0xfff) + (bd.buffer2_size & 0xfff);
 
         if ((bd.buffer1_size & 0xfff) > 2048) {
-            SCP_ERR(SCMOD) << __func__ << ":ERROR...ERROR...ERROR... -- xgmac buffer 1 len on send > 2048 (0x"
-                           << std::hex << bd.buffer1_size << ")";
+            SCP_WARN(SCMOD) << __func__ << ": xgmac buffer 1 len on send > 2048 (0x" << std::hex << bd.buffer1_size
+                            << ")";
         }
         if ((bd.buffer2_size & 0xfff) != 0) {
-            SCP_ERR(SCMOD) << __func__ << ":ERROR...ERROR...ERROR... -- xgmac buffer 2 len on send > 2048 (0x"
-                           << std::hex << bd.buffer2_size << ")";
+            SCP_WARN(SCMOD) << __func__ << ": xgmac buffer 2 len on send != 0 (0x" << std::hex << bd.buffer2_size
+                            << ")";
         }
-        if (size_t(len) >= sizeof(frame)) {
-            SCP_ERR(SCMOD) << __func__ << ": buffer overflow " << len << " read into " << sizeof(frame);
-            SCP_ERR(SCMOD) << __func__ << ": buffer1.size=" << bd.buffer1_size << "; buffer2.size=" << bd.buffer2_size;
+        if (len < 0 || size_t(len) > sizeof(frame) - size_t(frame_size)) {
+            SCP_WARN(SCMOD) << __func__ << ": buffer overflow " << len << " read into " << sizeof(frame);
+            bd.ctl_stat &= ~0x80000000;
+            xgmac_write_desc(&bd, 0);
+            m_regs[DMA_STATUS] |= DMA_STATUS_TJT | DMA_STATUS_AIS;
+            break;
         }
 
-        m_dma.bus_read(((bd.buffer2_addr << 32) | bd.buffer1_addr), ptr, len);
+        if (len > 0) {
+            m_dma.bus_read(((bd.buffer2_addr << 32) | bd.buffer1_addr), ptr, len);
+        }
         ptr += len;
         frame_size += len;
         if (bd.ctl_stat & 0x20000000) {
@@ -242,7 +254,9 @@ void xgmac::xgmac_enet_send()
             SCP_TRACE(SCMOD) << "Last buffer in frame, sending. Size: " << frame_size;
             m_tx_frame.resize(frame_size);
             memcpy(m_tx_frame.data(), frame, frame_size);
-            m_backend->send(m_tx_frame);
+            if (m_backend) {
+                m_backend->send(m_tx_frame);
+            }
 
             ptr = frame;
             frame_size = 0;

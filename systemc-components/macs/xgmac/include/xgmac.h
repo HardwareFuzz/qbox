@@ -73,11 +73,13 @@ public:
     xgmac(sc_core::sc_module_name name);
     virtual ~xgmac();
 
-    NetworkBackend* m_backend;
+    NetworkBackend* m_backend = nullptr;
     void set_backend(NetworkBackend* backend)
     {
         m_backend = backend;
-        m_backend->register_receive(this, eth_rx_sc, eth_can_rx_sc);
+        if (m_backend) {
+            m_backend->register_receive(this, eth_rx_sc, eth_can_rx_sc);
+        }
     }
 
     static void eth_rx_sc(void* opaque, Payload& frame) { ((xgmac*)opaque)->eth_rx(frame.data(), frame.size()); }
@@ -88,17 +90,27 @@ public:
     {
         unsigned char* ptr = trans.get_data_ptr();
         uint64_t addr = trans.get_address();
+        unsigned int len = trans.get_data_length();
 
         trans.set_dmi_allowed(false);
+        if (ptr == nullptr || len != 4) {
+            trans.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
+            return;
+        }
         trans.set_response_status(tlm::TLM_OK_RESPONSE);
 
         switch (trans.get_command()) {
-        case tlm::TLM_WRITE_COMMAND:
-            enet_write(addr, *(uint32_t*)ptr, 4);
+        case tlm::TLM_WRITE_COMMAND: {
+            uint32_t val = 0;
+            memcpy(&val, ptr, sizeof(val));
+            enet_write(addr, val, 4);
             break;
-        case tlm::TLM_READ_COMMAND:
-            *(uint32_t*)ptr = enet_read(addr, 4);
+        }
+        case tlm::TLM_READ_COMMAND: {
+            uint32_t val = static_cast<uint32_t>(enet_read(addr, 4));
+            memcpy(ptr, &val, sizeof(val));
             break;
+        }
         default:
             break;
         }
