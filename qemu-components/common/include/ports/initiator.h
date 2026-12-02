@@ -155,6 +155,18 @@ protected:
 
         if (!completed || !dmi_valid) return dmi_data;
 
+        /*
+         * DmiRegion maps host memory via memory_region_init_ram_ptr(), which is
+         * unconditionally readable and writable in QEMU. Do not install a DMI
+         * alias unless the target granted full read-write access; otherwise
+         * read-only ROMs and SMMU RO/WO pages lose write/read protection.
+         */
+        if (!dmi_data.is_read_write_allowed()) {
+            SCP_INFO(()) << "Skipping non-RW DMI for range [0x" << std::hex << dmi_data.get_start_address() << "-0x"
+                         << dmi_data.get_end_address() << "]";
+            return dmi_data;
+        }
+
         int shm_fd = -1;
         if (const auto* shm_ext = trans.get_extension<gs::ShmemIDExtension>()) shm_fd = shm_ext->m_fd;
 
