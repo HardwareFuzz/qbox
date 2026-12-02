@@ -152,18 +152,19 @@ private:
     void handle_exclusive_load(const tlm::tlm_generic_payload& txn, const ExclusiveAccessTlmExtension& ext)
     {
         const InitiatorId& id = get_initiator_id(txn);
-        RegionPtr region = find_region(txn);
-
-        if (region) {
-            /* Region already locked, do nothing */
-            return;
-        }
 
         /*
          * An exclusive load will unlock a previously locked region by the
          * same initiator.
          */
         unlock_region_by_id(id);
+
+        RegionPtr region = find_region(txn);
+
+        if (region) {
+            /* Region already locked by another initiator, do nothing */
+            return;
+        }
 
         lock_region(txn, id);
     }
