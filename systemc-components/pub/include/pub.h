@@ -89,11 +89,13 @@ private:
     void pub_update()
     {
         if (nmi_gen) {
+            nmi_gen = false;
             nmi_triggered_pub = true;
             nmi->write(1);
             nmi->write(0);
         }
         if (nmi_clear_status) {
+            nmi_clear_status = false;
             nmi_triggered_pub = false;
         }
         const bool hex_halt_value = !boot_status;
@@ -223,8 +225,10 @@ private:
         boot_status = false;
         prev_hex_halt = false;
         prev_hex_halt_valid = false;
+        ret_cfg = 0;
         dbg_cfg = 0;
         core_mem_stagger_ctl = 0;
+        coproc_enabled = false;
     }
 
     void b_transport(tlm::tlm_generic_payload& txn, sc_core::sc_time& delay)
@@ -232,20 +236,23 @@ private:
         unsigned int len = txn.get_data_length();
         unsigned char* ptr = txn.get_data_ptr();
         sc_dt::uint64 addr = txn.get_address();
-        assert(len == 4);
+        if (len != 4) {
+            txn.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
+            return;
+        }
 
         switch (txn.get_command()) {
         case tlm::TLM_READ_COMMAND: {
-            uint32_t data = pub_read(addr & 0xfff, len);
+            uint32_t data = pub_read(addr, len);
             memcpy(ptr, &data, len);
             SCP_INFO(()) << "b_transport read " << std::hex << addr << " " << data;
             break;
         }
         case tlm::TLM_WRITE_COMMAND: {
-            uint32_t data;
+            uint32_t data = 0;
             memcpy(&data, ptr, len);
             SCP_INFO(()) << "b_transport write " << std::hex << addr << " " << data;
-            pub_write(addr & 0xfff, data, len);
+            pub_write(addr, data, len);
             break;
         }
         default:
