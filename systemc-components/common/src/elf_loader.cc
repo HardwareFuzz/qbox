@@ -112,14 +112,24 @@ uint64_t elf_loader::read_segment(const segment& seg)
     size_t sz = seg.filesz;
     size_t offset = 0;
     while (sz) {
-        int s = read(m_fd, buff, (sz < sizeof(buff) ? sz : sizeof(buff)));
-        sz -= s;
-        if (!s) {
+        ssize_t s = read(m_fd, buff, (sz < sizeof(buff) ? sz : sizeof(buff)));
+        if (s <= 0) {
             SCP_FATAL("elf_loader") << "cannot read ELF file " << m_filename;
             exit(0);
         }
-        m_send(seg.phys + offset, buff, s);
-        offset += s;
+        sz -= static_cast<size_t>(s);
+        m_send(seg.phys + offset, buff, static_cast<size_t>(s));
+        offset += static_cast<size_t>(s);
+    }
+    if (seg.size > seg.filesz) {
+        std::memset(buff, 0, sizeof(buff));
+        size_t bss_sz = seg.size - seg.filesz;
+        while (bss_sz) {
+            size_t chunk = (bss_sz < sizeof(buff)) ? bss_sz : sizeof(buff);
+            m_send(seg.phys + offset, buff, chunk);
+            offset += chunk;
+            bss_sz -= chunk;
+        }
     }
     if (lseek(m_fd, 0, SEEK_SET) != 0) SCP_FATAL("elf_loader") << "cannot seek within ELF file " << m_filename;
 
