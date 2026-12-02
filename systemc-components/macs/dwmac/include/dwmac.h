@@ -491,11 +491,13 @@ public:
     dma dma_inst;
     phy phy_inst;
 
-    NetworkBackend* m_backend;
+    NetworkBackend* m_backend = nullptr;
     void set_backend(NetworkBackend* backend)
     {
         m_backend = backend;
-        m_backend->register_receive(this, eth_rx_sc, eth_can_rx_sc);
+        if (m_backend) {
+            m_backend->register_receive(this, eth_rx_sc, eth_can_rx_sc);
+        }
     }
 
     static void eth_rx_sc(void* opaque, Payload& frame) { ((dwmac*)opaque)->payload_recv(frame); }
@@ -515,17 +517,27 @@ public:
     {
         unsigned char* ptr = trans.get_data_ptr();
         uint64_t addr = trans.get_address();
+        unsigned int len = trans.get_data_length();
 
         trans.set_dmi_allowed(false);
+        if (ptr == nullptr || len != 4) {
+            trans.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
+            return;
+        }
         trans.set_response_status(tlm::TLM_OK_RESPONSE);
 
         switch (trans.get_command()) {
-        case tlm::TLM_WRITE_COMMAND:
-            write_word(addr, *(uint32_t*)ptr);
+        case tlm::TLM_WRITE_COMMAND: {
+            uint32_t val = 0;
+            memcpy(&val, ptr, sizeof(val));
+            write_word(addr, val);
             break;
-        case tlm::TLM_READ_COMMAND:
-            *(uint32_t*)ptr = read_word(addr);
+        }
+        case tlm::TLM_READ_COMMAND: {
+            uint32_t val = read_word(addr);
+            memcpy(ptr, &val, sizeof(val));
             break;
+        }
         default:
             break;
         }

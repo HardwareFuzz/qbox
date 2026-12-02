@@ -135,8 +135,8 @@ uint32_t dwmac::read_word(uint32_t address)
         return DWMAC_VERSION_VALUE;
 
     case DWMAC_WAKE_UP_FILTER:
-        SCP_ERR(SCMOD) << "WakeUp register no supported";
-        abort();
+        SCP_WARN(SCMOD) << "WakeUp register not supported";
+        return 0;
 
     case DWMAC_PMT:
         return m_pmt;
@@ -286,12 +286,16 @@ void dwmac::write_word(uint32_t address, uint32_t data)
         m_dma.opr_mode.ftf = 0;
         if (m_dma.opr_mode.sr) {
             if (m_dma.intr.getRxState() == DwmacState::RX_STOPPED) m_dma.intr.setRxState(DwmacState::RX_SUSPENDED);
+        } else {
+            m_dma.intr.setRxState(DwmacState::RX_STOPPED);
         }
         if (m_dma.opr_mode.st) {
             if (m_dma.intr.getTxState() == DwmacState::TX_STOPPED) {
                 m_dma.intr.setTxState(DwmacState::TX_SUSPENDED);
                 m_tx_event.notify();
             }
+        } else {
+            m_dma.intr.setTxState(DwmacState::TX_STOPPED);
         }
         return;
 
@@ -370,8 +374,8 @@ void dwmac::write_word(uint32_t address, uint32_t data)
         return;
 
     case DWMAC_WAKE_UP_FILTER:
-        SCP_ERR(SCMOD) << "WakeUp register not supported";
-        abort();
+        SCP_WARN(SCMOD) << "WakeUp register not supported";
+        return;
 
     case DWMAC_PMT:
         m_pmt = data;
@@ -495,8 +499,7 @@ void dwmac::move_to_next_tx_desc(dma_desc& desc)
             m_dma.current_tx_desc = desc.des3;
         } else {
             if (desc.des01.etx.buffer2_size > 0 || desc.des3 != 0) {
-                SCP_ERR(SCMOD) << "TX: second buffer not supported !";
-                exit(1);
+                SCP_WARN(SCMOD) << "TX: second buffer not supported";
             }
             m_dma.current_tx_desc += m_dma.desc_size() + (m_dma.bus_mode.dsl * 4);
         }
@@ -549,6 +552,14 @@ bool dwmac::tx()
 
     m_dma.intr.setTxState(DwmacState::TX_READING);
 
+    if (desc.des01.etx.buffer1_size > m_tx_frame.capacity()) {
+        SCP_WARN(SCMOD) << "TX buffer exceeds frame capacity";
+        desc.des01.etx.own = 0;
+        dma_inst.bus_write(m_dma.current_tx_desc, (uint8_t*)&desc, m_dma.desc_size());
+        m_dma.intr.setTxState(DwmacState::TX_SUSPENDED);
+        interrupts_fire(InterruptRegister::TxJabberTimeout);
+        return false;
+    }
     m_tx_frame.resize(desc.des01.etx.buffer1_size);
     dma_inst.bus_read(desc.des2, m_tx_frame.data(), desc.des01.etx.buffer1_size);
 
@@ -564,10 +575,20 @@ bool dwmac::tx()
 
         // read next descriptor
         if (!read_tx_desc(&desc)) {
-            SCP_ERR(SCMOD) << "cannot read descriptor";
-            exit(1);
+            SCP_WARN(SCMOD) << "cannot read continuation descriptor";
+            m_dma.intr.setTxState(DwmacState::TX_SUSPENDED);
+            interrupts_fire(InterruptRegister::TxBufUnavailable);
+            return false;
         }
-        int offset = m_tx_frame.size();
+        size_t offset = m_tx_frame.size();
+        if (desc.des01.etx.buffer1_size > m_tx_frame.capacity() - offset) {
+            SCP_WARN(SCMOD) << "TX chained frame exceeds capacity";
+            desc.des01.etx.own = 0;
+            dma_inst.bus_write(m_dma.current_tx_desc, (uint8_t*)&desc, m_dma.desc_size());
+            m_dma.intr.setTxState(DwmacState::TX_SUSPENDED);
+            interrupts_fire(InterruptRegister::TxJabberTimeout);
+            return false;
+        }
         m_tx_frame.resize(offset + desc.des01.etx.buffer1_size);
         dma_inst.bus_read(desc.des2, m_tx_frame.data() + offset, desc.des01.etx.buffer1_size);
     }
@@ -583,39 +604,26 @@ bool dwmac::tx()
         uint8_t* buffer = m_tx_frame.data();
         uint32_t len = m_tx_frame.size();
 
-        if (len >= 14 && buffer[12] == 0x08 && buffer[13] == 0x00) {
+        if (len >= 34 && buffer[12] == 0x08 && buffer[13] == 0x00) {
             // IPv4 packet
             uint8_t* ipv4_pkt = &buffer[14];
             uint32_t ipv4_header_len = 4 * (ipv4_pkt[0] & 0x0f);
 
             /* IPv4 checksum */
-            if (len >= (14 + ipv4_header_len)) {
+            if (ipv4_header_len >= 20 && len >= (14 + ipv4_header_len)) {
                 *(uint16_t*)(ipv4_pkt + 10) = 0;
                 uint32_t csum = checksum(ipv4_pkt, ipv4_header_len, 0);
-                // printf("Calculated checksum: %02x%02x\n", (csum >> 8) & 0xff, csum &
-                // 0xff);
                 *(uint16_t*)(ipv4_pkt + 10) = csum;
             }
 
             const uint8_t ip_prot = ipv4_pkt[9];
 
             /* TCP/UDP checksum */
-            if ((desc.des01.etx.checksum_insertion == 3) && len >= 24 && (ip_prot == 0x06 || ip_prot == 0x11)) {
-                int csum_offset;
-
-                switch (ip_prot) {
-                case 0x06:
-                    /* TCP */
-                    csum_offset = 16;
-                    break;
-
-                case 0x11:
-                    /* UDP */
-                    csum_offset = 6;
-                    break;
-
-                default:
-                    assert(false);
+            if ((desc.des01.etx.checksum_insertion == 3) && ipv4_header_len >= 20 &&
+                (ip_prot == 0x06 || ip_prot == 0x11)) {
+                int csum_offset = (ip_prot == 0x06) ? 16 : 6;
+                if (len < 14 + ipv4_header_len + static_cast<uint32_t>(csum_offset) + 2) {
+                    goto skip_csum;
                 }
 
                 uint8_t* tcp_seg = &ipv4_pkt[ipv4_header_len];
@@ -645,8 +653,11 @@ bool dwmac::tx()
         }
     }
 
+skip_csum:
     SCP_TRACE(SCMOD) << "sending frame of length " << (unsigned)m_tx_frame.size();
-    m_backend->send(m_tx_frame);
+    if (m_backend) {
+        m_backend->send(m_tx_frame);
+    }
 
     m_dma.intr.setTxState(DwmacState::TX_CLOSING);
 
@@ -690,6 +701,8 @@ bool dwmac::rx(Payload& frame)
 
     if (desc.des01.erx.buffer1_size < frame.size()) {
         SCP_DEBUG(SCMOD) << "RX buffer too small";
+        m_dma.intr.setRxState(DwmacState::RX_SUSPENDED);
+        interrupts_fire(InterruptRegister::Overflow);
         return false;
     }
 
