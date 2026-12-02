@@ -38,28 +38,23 @@ void MACAddress::zero() { memset(m_bytes, 0, 6); }
 
 bool MACAddress::set_from_str(const std::string& mac)
 {
-    std::vector<std::string> strs;
-
-    char* token;
-    const char s[2] = ":";
-    token = strtok((char*)mac.c_str(), s);
-    while (token != NULL) {
-        strs.push_back(token);
-        token = strtok(NULL, s);
-    }
-
-    // boost::split(strs, mac, boost::is_any_of(":"));
-    if (strs.size() != 6) {
+    if (mac.size() != 17) {
         return false;
     }
 
+    uint8_t parsed[6];
     for (int i = 0; i < 6; i++) {
-        std::string& s = strs[i];
-        if (s.size() != 2 || s.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+        size_t pos = static_cast<size_t>(i) * 3;
+        if (i < 5 && mac[pos + 2] != ':') {
             return false;
         }
-        m_bytes[i] = (uint8_t)std::strtoul(s.c_str(), NULL, 16);
+        std::string octet = mac.substr(pos, 2);
+        if (octet.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+            return false;
+        }
+        parsed[i] = static_cast<uint8_t>(std::strtoul(octet.c_str(), nullptr, 16));
     }
 
+    std::memcpy(m_bytes, parsed, sizeof(m_bytes));
     return true;
 }

@@ -55,7 +55,7 @@ public:
 
     bool operator>=(const MACAddress& other) const { return memcmp(m_bytes, other.m_bytes, 6) >= 0; }
 
-    uint8_t operator[](int i) const { return (i < 6) ? m_bytes[i] : 0; }
+    uint8_t operator[](int i) const { return (i >= 0 && i < 6) ? m_bytes[i] : 0; }
 };
 
 #endif

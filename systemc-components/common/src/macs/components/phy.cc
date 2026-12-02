@@ -94,6 +94,10 @@ void phy::mdio_reg_write(uint8_t reg, uint16_t value)
         }
         if (value & BMCR_RESET) {
             SCP_DEBUG(SCMOD) << "mii: reset !";
+            m_ctl = 0;
+            m_status = BMSR_100FULL | BMSR_ANEGCOMPLETE | BMSR_LSTATUS;
+            m_adv = ADVERTISE_ALL;
+            break;
         }
         if (value & BMCR_PDOWN) {
             SCP_DEBUG(SCMOD) << "mii: power down !";
@@ -102,7 +106,6 @@ void phy::mdio_reg_write(uint8_t reg, uint16_t value)
         m_ctl = value;
         m_ctl &= ~BMCR_RESET;
         m_ctl &= ~BMCR_ANRESTART;
-        m_ctl &= ~BMCR_PDOWN;
 
         break;
     case MII_ADVERTISE:
