@@ -112,15 +112,13 @@ public:
     }
     void del_dev(QemuDeviceBaseIF* d)
     {
-        if (m_running) {
-            std::lock_guard<std::mutex> lock(m_lock);
-            devices.remove(d);
-        }
+        std::lock_guard<std::mutex> lock(m_lock);
+        devices.remove(d);
     }
     bool can_run()
     {
-        if (!m_running) return false;
         std::lock_guard<std::mutex> lock(m_lock);
+        if (!m_running) return false;
         bool can_run = false;
         // In SINGLE mode, check if another CPU could run
         for (auto const& i : devices) {
@@ -202,7 +200,7 @@ protected:
         for (auto p : m_conf_broker.get_unconsumed_preset_values([&](const std::pair<std::string, cci::cci_value>& iv) {
                  return iv.first.find(std::string(name()) + "." + args) == 0;
              })) {
-            if (p.second.get_string().is_string()) {
+            if (p.second.is_string()) {
                 const std::string arg_name = p.first.substr(l + strlen(args));
                 const std::string arg_value = p.second.get_string();
                 SCP_INFO(()) << "Added QEMU argument : " << arg_name << " " << arg_value;
@@ -368,7 +366,10 @@ public:
     virtual ~QemuInstance()
     {
         qemu_instance_order::unregister_instance(this);
-        m_running = false;
+        {
+            std::lock_guard<std::mutex> lock(m_lock);
+            m_running = false;
+        }
         if (m_mcips_plugin) {
             m_mcips_plugin.reset();
         }
@@ -445,7 +446,8 @@ public:
     {
         std::shared_ptr<gs::tlm_quantumkeeper_extended> qk;
         /* only multi-mode sync should have separate QK's per CPU */
-        if (m_first_qk && m_tcg_mode != TCG_MULTI) {
+        if (m_first_qk &&
+            (m_tcg_mode != TCG_MULTI || m_first_qk->get_thread_type() == gs::SyncPolicy::SYSTEMC_THREAD)) {
             qk = m_first_qk;
         } else {
             qk = gs::tlm_quantumkeeper_factory(p_sync_policy);
@@ -453,7 +455,10 @@ public:
         if (!qk) SCP_FATAL(())("No quantum keeper found with name : {}", p_sync_policy.get_value());
         if (!m_first_qk) m_first_qk = qk;
         if (qk->get_thread_type() == gs::SyncPolicy::SYSTEMC_THREAD) {
-            assert(m_tcg_mode == TCG_COROUTINE);
+            if (p_tcg_mode.is_preset_value() && m_tcg_mode != TCG_COROUTINE) {
+                SCP_WARN(()) << "This quantum keeper can only be used with TCG_COROUTINES";
+            }
+            m_tcg_mode = TCG_COROUTINE;
         }
         /* The p_sync_policy parameter should not be modified anymore */
         p_sync_policy.lock();
@@ -637,7 +642,11 @@ public:
      */
     QemuInstanceDmiManager& get_dmi_manager() { return m_dmi_mgr; }
 
-    int number_devices() { return devices.size(); }
+    int number_devices()
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        return devices.size();
+    }
 
 private:
     void before_end_of_elaboration() override
@@ -650,7 +659,7 @@ private:
 
     void reset_cb(const bool val)
     {
-        if (val == 1) {
+        if (val == 1 && is_inited()) {
             m_inst.system_reset();
         }
     }
