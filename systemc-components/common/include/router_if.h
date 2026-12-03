@@ -69,8 +69,10 @@ public:
         {
             if (addr < address || (addr - address) >= size) return false;
             if (!dim_strides.empty()) {
+                if (dim_strides.size() != dim_counts.size()) return false;
                 sc_dt::uint64 r = addr - address;
                 for (size_t k = 0; k < dim_strides.size(); k++) {
+                    if (dim_strides[k] == 0) return false;
                     sc_dt::uint64 idx = r / dim_strides[k];
                     if (idx >= dim_counts[k]) return false;
                     r = r % dim_strides[k];
@@ -79,6 +81,45 @@ public:
             }
             if (stride == 0) return true;
             return ((addr - address) % stride) < elem_size;
+        }
+
+        bool claims_range(sc_dt::uint64 addr, sc_dt::uint64 len) const
+        {
+            if (len == 0) return claims(addr);
+            if (addr < address || (addr - address) >= size || len > size - (addr - address)) return false;
+            if (dim_strides.empty()) {
+                // Plain range (stride == 0) or contiguous 1D bank (stride <= elem_size): no gaps.
+                if (stride == 0 || stride <= elem_size) return true;
+                sc_dt::uint64 r = (addr - address) % stride;
+                return r < elem_size && len <= elem_size - r;
+            }
+            if (dim_strides.size() != dim_counts.size()) return false;
+            sc_dt::uint64 r = addr - address;
+            std::vector<sc_dt::uint64> idxs(dim_strides.size(), 0);
+            for (size_t k = 0; k < dim_strides.size(); k++) {
+                if (dim_strides[k] == 0) return false;
+                sc_dt::uint64 idx = r / dim_strides[k];
+                if (idx >= dim_counts[k]) return false;
+                idxs[k] = idx;
+                r = r % dim_strides[k];
+            }
+            if (r >= elem_size) return false;
+            sc_dt::uint64 run = elem_size - r;
+            sc_dt::uint64 unit = elem_size;
+            for (size_t k = dim_strides.size(); k-- > 0;) {
+                if (dim_strides[k] > unit) break;
+                sc_dt::uint64 rem_elems = dim_counts[k] - 1 - idxs[k];
+                if (rem_elems > 0) {
+                    if (rem_elems > (size - run) / dim_strides[k]) return true;
+                    run += rem_elems * dim_strides[k];
+                }
+                if (dim_counts[k] > size / dim_strides[k]) {
+                    unit = size;
+                } else {
+                    unit = dim_counts[k] * dim_strides[k];
+                }
+            }
+            return len <= run;
         }
     };
 

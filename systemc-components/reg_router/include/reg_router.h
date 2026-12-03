@@ -249,10 +249,11 @@ public:
         lazy_initialize();
 
         sc_dt::uint64 addr = trans.get_address();
+        sc_dt::uint64 len = trans.get_data_length();
 
         std::shared_ptr<target_info> best;
         for (auto& ti : mem_targets) {
-            if (!ti->claims(addr)) continue;
+            if (!ti->claims_range(addr, len)) continue;
             if (!best || ti->priority < best->priority)
                 best = ti;
             else if (ti->priority == best->priority && ti != best)
@@ -287,14 +288,32 @@ protected:
     // O(prod(a.counts) * elem_size) at bind time; fine at elaboration.
     static bool banks_element_overlap(const std::shared_ptr<target_info>& a, const std::shared_ptr<target_info>& b)
     {
-        const auto& s = a->dim_strides.empty() ? std::vector<sc_dt::uint64>{ a->stride } : a->dim_strides;
-        const auto& c = a->dim_counts.empty() ? std::vector<sc_dt::uint64>{ 1 } : a->dim_counts;
+        if (a->elem_size == 0 || a->size == 0) return false;
+        std::vector<sc_dt::uint64> s;
+        std::vector<sc_dt::uint64> c;
+        if (!a->dim_strides.empty()) {
+            if (a->dim_strides.size() != a->dim_counts.size()) return false;
+            s = a->dim_strides;
+            c = a->dim_counts;
+        } else if (a->stride != 0) {
+            sc_dt::uint64 count = 1 + (a->size - 1) / a->stride;
+            s = { a->stride };
+            c = { count };
+        } else {
+            return false;
+        }
+        for (size_t k = 0; k < c.size(); k++) {
+            if (c[k] == 0 || s[k] == 0) return false;
+        }
         std::vector<size_t> idx(s.size(), 0);
         while (true) {
             sc_dt::uint64 off = 0;
             for (size_t k = 0; k < s.size(); k++) off += idx[k] * s[k];
-            for (sc_dt::uint64 byte = 0; byte < a->elem_size; byte++) {
-                if (b->claims(a->address + off + byte)) return true;
+            if (off < a->size) {
+                sc_dt::uint64 max_bytes = std::min(a->elem_size, a->size - off);
+                for (sc_dt::uint64 byte = 0; byte < max_bytes; byte++) {
+                    if (b->claims(a->address + off + byte)) return true;
+                }
             }
             size_t k = s.size();
             while (k-- > 0) {
@@ -347,7 +366,7 @@ protected:
                         bool overlaps_range = ((ti_ptr->address >= mem->address) &&
                                                ((ti_ptr->address - mem->address) < mem->size)) ||
                                               ((ti_ptr->address < mem->address) &&
-                                               ((ti_ptr->address + ti_ptr->size) > mem->address));
+                                               ((mem->address - ti_ptr->address) < ti_ptr->size));
                         if (!overlaps_range) continue;
 
                         bool ti_gapped = ti_ptr->stride != 0 || !ti_ptr->dim_strides.empty();
