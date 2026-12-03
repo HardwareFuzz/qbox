@@ -103,7 +103,7 @@ class biflow_socket : public sc_core::sc_module, public biflow_bindable
             sc_core::sc_time delay = sc_core::SC_ZERO_TIME;
             output_socket->b_transport(txn, delay);
             m_queue.erase(m_queue.begin(), m_queue.begin() + sending);
-            m_can_send -= sending;
+            if (!m_infinite) m_can_send -= sending;
         }
     }
     void initiator_ctrl(tlm::tlm_generic_payload& txn, sc_core::sc_time& t)
@@ -342,20 +342,26 @@ class biflow_router_socket : public sc_core::sc_module, public biflow_multibinda
         void route_data(tlm::tlm_generic_payload& txn, sc_core::sc_time& t)
         {
             T* ptr = (T*)txn.get_data_ptr();
+            unsigned int count = txn.get_streaming_width();
+            if (count == 0) {
+                count = txn.get_data_length();
+            }
             bool sent = false;
             for (auto& remote : m_remotes) {
                 if (&remote != this && (!m_sendto || m_sendto == &remote)) {
                     sent = true;
                     remote.socket.set_default_txn(txn);
-                    for (int i = 0; i < txn.get_data_length(); i++) {
-                        T data;
-                        memcpy(&data, &(ptr[i]), sizeof(T));
-                        remote.socket.enqueue(data);
+                    if (ptr) {
+                        for (unsigned int i = 0; i < count; i++) {
+                            T data;
+                            memcpy(&data, &(ptr[i]), sizeof(T));
+                            remote.socket.enqueue(data);
+                        }
                     }
                 }
             }
             if (!sent) {
-                SCP_WARN(())("Should have been sent - sendto {}", m_sendto->name());
+                SCP_WARN(())("Should have been sent - sendto {}", m_sendto ? m_sendto->name() : "<none>");
             }
         }
 
