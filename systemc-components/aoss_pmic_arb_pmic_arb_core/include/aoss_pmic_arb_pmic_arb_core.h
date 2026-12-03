@@ -15,6 +15,7 @@
 #include <cciutils.h>
 #include <module_factory_registery.h>
 #include "aoss_pmic_arb_pmic_arb_core_gen.h"
+#include <cstring>
 #include <ports/multiinitiator-signal-socket.h>
 /**
  * The model was generated using this command:
@@ -37,11 +38,12 @@ class aoss_pmic_arb_pmic_arb_core : public sc_core::sc_module, public aoss_pmic_
     sc_core::sc_event reset_ev;
 
     sc_core::sc_time last_reset = sc_core::SC_ZERO_TIME;
+    bool m_has_reset = false;
     void do_reset()
     {
         // Insist that SystemC time moves forward at least by more than a zero timed delta between resets
         // (Call it a debounce protection!)
-        if (last_reset == sc_core::sc_time_stamp()) return;
+        if (m_has_reset && last_reset == sc_core::sc_time_stamp()) return;
 
         SCP_INFO(())("Initiate Reset sequence");
 
@@ -50,6 +52,7 @@ class aoss_pmic_arb_pmic_arb_core : public sc_core::sc_module, public aoss_pmic_
         // convenience socket.
         reset.async_write_vector({ 1, 0 });
         last_reset = sc_core::sc_time_stamp();
+        m_has_reset = true;
     }
 
 public:
@@ -73,11 +76,21 @@ public:
         SCP_TRACE(())("Before End of Elaboration, registering callbacks");
         /* Add callbacks tt the registers*/
         /* e.g. MYREG.post_write([&](TXN(txn)) {... my function...}); */
-        PMIC_ARB_CHNL_CMD.post_write([&](TXN()) {
+        PMIC_ARB_CHNL_CMD.post_write([&](TXN(txn)) {
+            if ((txn.get_address() & 0xffff) != 0) {
+                return;
+            }
+            if (!txn.get_data_ptr() || txn.get_data_length() < sizeof(uint32_t)) {
+                return;
+            }
+            uint32_t cmd = 0;
+            std::memcpy(&cmd, txn.get_data_ptr(), sizeof(uint32_t));
+            const uint32_t mask = (OPCODE.bit_length() >= 32) ? ~0u : ((1u << OPCODE.bit_length()) - 1u);
+            const uint32_t opcode = (cmd >> OPCODE.bit_start()) & mask;
             SCP_DEBUG(())
-            ("PMIC_ARB_CHNL_CMD was written to with value: {:x} (the OPCODE is {}) ", PMIC_ARB_CHNL_CMD[0],
-             (int)OPCODE);
-            if (OPCODE == 0x3) reset_ev.notify();
+            ("PMIC_ARB_CHNL_CMD was written at 0x{:x} with value: {:x} (the OPCODE is {}) ", txn.get_address(), cmd,
+             opcode);
+            if (opcode == 0x3) reset_ev.notify();
         });
     }
 };
