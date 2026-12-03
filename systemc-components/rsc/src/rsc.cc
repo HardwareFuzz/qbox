@@ -48,11 +48,23 @@ rsc::rsc(sc_core::sc_module_name _name)
 
     target_socket.bind(M.target_socket);
     reset.register_value_changed_cb([&](bool value) {
+        m_in_reset = value;
         if (value) {
             SCP_WARN(()) << "Reset";
+            set_irq_ev.cancel();
+            clear_irq_ev.cancel();
+            for (uint32_t d = 0; d < NUM_DRV; d++) {
+                m_prev_trigger[d] = 0;
+            }
         }
         M.reset(value);
-        if (!value) {
+        if (value) {
+            for (uint32_t d = 0; d < NUM_DRV; d++) {
+                if (irq[d].size() > 0) {
+                    irq[d]->write(false);
+                }
+            }
+        } else {
             for (uint32_t d = 0; d < NUM_DRV; d++) {
                 update_irq(d);
             }
@@ -72,11 +84,21 @@ void rsc::before_end_of_elaboration()
     for (uint32_t d = 0; d < NUM_DRV; d++) {
         reg_bank* control = m_drv[d].control;
         control->post_write([this, d, control](TXN(txn)) {
+            if (m_in_reset) return;
             const auto access = control->decode_access(txn);
-            if (!access) return;
+            if (!access || access.indices.empty()) return;
             const uint32_t tcs = access.indices[0];
+            if (tcs >= m_drv[d].num_tcs) return;
             const uint32_t ctl = static_cast<uint32_t>((*control)[tcs]);
-            if ((ctl & AMC_MODE_EN) && (ctl & AMC_MODE_TRIGGER)) {
+            const uint32_t bit = (1u << tcs);
+            const bool prev_trig = (m_prev_trigger[d] & bit) != 0;
+            const bool cur_trig = (ctl & AMC_MODE_TRIGGER) != 0;
+            if (cur_trig) {
+                m_prev_trigger[d] |= bit;
+            } else {
+                m_prev_trigger[d] &= ~bit;
+            }
+            if ((ctl & AMC_MODE_EN) && cur_trig && !prev_trig) {
                 trigger_tcs(d, tcs);
             }
         });
@@ -84,6 +106,7 @@ void rsc::before_end_of_elaboration()
         // AMC completion IRQ clear: write-1-to-clear of the status bits.
         gs::gs_register<uint32_t>* clr = m_drv[d].irq_clear;
         clr->post_write([this, d, clr](TXN()) {
+            if (m_in_reset) return;
             const uint32_t w = static_cast<uint32_t>(*clr);
             *m_drv[d].irq_status = static_cast<uint32_t>(*m_drv[d].irq_status) & ~w;
             *clr = 0;
@@ -91,7 +114,10 @@ void rsc::before_end_of_elaboration()
         });
 
         gs::gs_register<uint32_t>* en = m_drv[d].irq_enable;
-        en->post_write([this, d](TXN()) { update_irq(d); });
+        en->post_write([this, d](TXN()) {
+            if (m_in_reset) return;
+            update_irq(d);
+        });
     }
 }
 

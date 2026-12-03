@@ -29,6 +29,7 @@ class rsc : public sc_core::sc_module, public rsc_gen
     gs::json_module M;
     sc_core::sc_event set_irq_ev;
     sc_core::sc_event clear_irq_ev;
+    bool m_in_reset = false;
 
     static constexpr uint32_t NUM_DRV = 4;
     static constexpr uint32_t CMDS_PER_TCS = 16;
@@ -36,6 +37,7 @@ class rsc : public sc_core::sc_module, public rsc_gen
     static constexpr uint32_t AMC_MODE_TRIGGER = (1u << 24);
     static constexpr uint32_t TCS_STATUS_IDLE = (1u << 0);
     static constexpr uint32_t CMD_STATUS_DONE = (1u << 0) | (1u << 8) | (1u << 16);
+    uint32_t m_prev_trigger[NUM_DRV] = {};
 
     // Per-DRV views of the generated registers (TCS counts differ per DRV: 4, 4, 8, 3).
     struct drv_view {
