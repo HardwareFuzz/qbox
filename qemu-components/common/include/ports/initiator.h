@@ -159,8 +159,7 @@ protected:
         if (const auto* shm_ext = trans.get_extension<gs::ShmemIDExtension>()) shm_fd = shm_ext->m_fd;
 
         const uint64_t start = dmi_data.get_start_address();
-        const uint64_t end = dmi_data.get_end_address();
-        if (start > end) return tlm::tlm_dmi{};
+        if (!QemuInstanceDmiManager::DmiRegion::is_valid_tlm_dmi(dmi_data)) return tlm::tlm_dmi{};
 
         const bool topology_locked = m_inst->get().is_iothread_locked();
         if (!topology_locked) m_inst->get().lock_iothread();
@@ -173,8 +172,13 @@ protected:
                              << dmi_data.get_end_address() << "]";
                 qemu::RcuReadLock rcu_read_lock = m_inst->get().rcu_read_lock_new();
                 DmiRegionAlias::Ptr alias = m_inst->get_dmi_manager().get_new_region_alias(dmi_data, shm_fd);
-                m_dmi_aliases[start] = alias;
-                add_dmi_mr_alias(m_dmi_aliases[start]);
+                if (!alias) {
+                    SCP_WARN(()) << "Ignoring invalid DMI alias for range [0x" << std::hex
+                                 << dmi_data.get_start_address() << "-0x" << dmi_data.get_end_address() << "]";
+                } else {
+                    m_dmi_aliases[start] = alias;
+                    add_dmi_mr_alias(m_dmi_aliases[start]);
+                }
             } else {
                 SCP_INFO(())("Already have DMI for 0x{:x}", start);
             }

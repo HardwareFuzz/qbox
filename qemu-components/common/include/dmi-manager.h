@@ -88,16 +88,25 @@ public:
 
         bool m_retiring = false;
 
+    public:
+        static bool is_valid_tlm_dmi(const tlm::tlm_dmi& info)
+        {
+            uint64_t start = info.get_start_address();
+            uint64_t end = info.get_end_address();
+            if (info.get_dmi_ptr() == nullptr) return false;
+            if (start > end) return false;
+            if (start == 0 && end == std::numeric_limits<uint64_t>::max()) return false;
+            return true;
+        }
+
         static uint64_t size_from_tlm_dmi(const tlm::tlm_dmi& info)
         {
             uint64_t start = info.get_start_address();
             uint64_t end = info.get_end_address();
-            assert(start < end);
+            assert(start <= end);
             assert(!((start == 0) && (end == std::numeric_limits<uint64_t>::max())));
             return end - start + 1;
         }
-
-    public:
         DmiRegion() = default;
 
         DmiRegion(const tlm::tlm_dmi& info, int priority, qemu::LibQemu& inst, int fd = -1)
@@ -231,8 +240,13 @@ public:
      */
     void get_region(const tlm::tlm_dmi& info, int fd = -1)
     {
+        if (!DmiRegion::is_valid_tlm_dmi(info)) {
+            SCP_WARN("DMI.Libqbox") << "Ignoring invalid DMI descriptor: " << info;
+            return;
+        }
+
         DmiRegion::Key start = DmiRegion::key_from_tlm_dmi(info);
-        uint64_t size = (info.get_end_address() - info.get_start_address()) + 1;
+        uint64_t size = DmiRegion::size_from_tlm_dmi(info);
 
         tlm::tlm_dmi dmi;
         dmi.set_start_address(info.get_start_address());
@@ -243,14 +257,13 @@ public:
 
         auto existing_it = m_regions.find(start);
         if (existing_it != m_regions.end()) {
-            if (existing_it->second.get_size() != size) {
-                SCP_INFO("DMI.Libqbox")
-                ("Overlapping DMI regions old size {:x} new size {:x}!", existing_it->second.get_size(), size);
-                m_root.del_subregion(existing_it->second.get_mut_mr());
-                m_regions.erase(existing_it);
-            } else {
-                return; // Identical region exists
+            if (existing_it->second.get_size() >= size) {
+                return; // Existing backing region already covers [start, start + size)
             }
+            SCP_INFO("DMI.Libqbox")
+            ("Expanding DMI region old size {:x} new size {:x}!", existing_it->second.get_size(), size);
+            m_root.del_subregion(existing_it->second.get_mut_mr());
+            m_regions.erase(existing_it);
         }
         DmiRegion region = DmiRegion(dmi, 0, m_inst, fd);
         m_root.add_subregion(region.get_mut_mr(), region.get_key());
@@ -282,6 +295,10 @@ public:
      */
     DmiRegionAlias::Ptr get_new_region_alias(const tlm::tlm_dmi& info, int fd = -1)
     {
+        if (!DmiRegion::is_valid_tlm_dmi(info)) {
+            SCP_WARN("DMI.Libqbox") << "Rejecting invalid DMI alias descriptor: " << info;
+            return nullptr;
+        }
         get_region(info, fd);
         return std::make_shared<DmiRegionAlias>(m_root, info, m_inst);
     }
