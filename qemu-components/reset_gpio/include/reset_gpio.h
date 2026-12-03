@@ -20,9 +20,12 @@ class reset_gpio : public QemuDevice
     SCP_LOGGER();
     QemuInitiatorSignalSocket m_reset_i;
     QemuTargetSignalSocket m_reset_t;
+    TargetSignalSocket<bool> m_reset_out_done;
 
     bool m_qemu_resetting = false;
-    bool m_systemc_resetting = false;
+    bool m_reset_out_active = false;
+    bool m_reset_in_active = false;
+    bool m_has_reset_out_targets = false;
     sc_core::sc_event m_reset_ev;
 
 public:
@@ -37,24 +40,35 @@ public:
         : QemuDevice(n, inst, "reset_gpio")
         , m_reset_i("_qemu_reset_i")
         , m_reset_t("_qemu_reset_t")
+        , m_reset_out_done("_reset_out_done")
         , reset_out("reset_out")
         , reset_in("reset_in")
     {
         SCP_TRACE(())("Init");
         m_reset_i.bind(m_reset_t);
 
+        m_reset_out_done.register_value_changed_cb([&](bool value) {
+            if (!value && m_reset_out_active) {
+                SCP_INFO(())("SystemC done resetting");
+                m_reset_out_active = false;
+                m_reset_ev.notify();
+            }
+        });
+
         /* QEMU signalling reset*/
         m_reset_t.register_value_changed_cb([&](bool value) {
             sc_core::sc_suspendable(); // we should never be in a situation where the caller is waiting for us to
                                        // complete, so we can remove the unsuspendable restriction
             if (value) {
-                if (!m_systemc_resetting && !m_qemu_resetting) {
+                if (!m_qemu_resetting) {
                     SCP_INFO(())("QEMU resetting");
                     m_qemu_resetting = true;
 
-                    SCP_DEBUG(())("Starting SystemC reset");
-                    m_systemc_resetting = true;
-                    reset_out.async_write_vector({ 1, 0 }); // Async reset systemc
+                    if (!m_reset_in_active && !m_reset_out_active && m_has_reset_out_targets) {
+                        SCP_DEBUG(())("Starting SystemC reset");
+                        m_reset_out_active = true;
+                        reset_out.async_write_vector({ 1, 0 }); // Async reset systemc
+                    }
                 }
             } else {
                 assert(m_qemu_resetting);
@@ -62,7 +76,7 @@ public:
                 SCP_INFO(())("QEMU done resetting");
                 m_qemu_resetting = false;
                 m_reset_ev.notify();
-                while (m_systemc_resetting) {
+                while (m_reset_out_active || m_reset_in_active) {
                     SCP_DEBUG(())("Waiting for SystemC to be done resetting");
                     wait(m_reset_ev);
                 }
@@ -73,18 +87,21 @@ public:
         /* SystemC signalling reset*/
         reset_in.register_value_changed_cb([&](bool value) {
             if (value) {
-                if (!m_systemc_resetting && !m_qemu_resetting) {
-                    SCP_INFO(())("SystemC resetting");
-                    m_systemc_resetting = true;
-
-                    SCP_DEBUG(())("Starting QEMU reset");
-                    m_qemu_resetting = true;
-                    m_inst.get().system_reset(); // Async reset qemu
+                if (!m_reset_in_active) {
+                    m_reset_in_active = true;
+                    if (!m_qemu_resetting && !m_reset_out_active) {
+                        SCP_INFO(())("SystemC resetting");
+                        SCP_DEBUG(())("Starting QEMU reset");
+                        m_qemu_resetting = true;
+                        m_inst.get().system_reset(); // Async reset qemu
+                    }
                 }
             } else {
-                assert(m_systemc_resetting);
+                if (!m_reset_in_active) {
+                    return;
+                }
                 SCP_INFO(())("SystemC done resetting");
-                m_systemc_resetting = false;
+                m_reset_in_active = false;
                 m_reset_ev.notify();
                 while (m_qemu_resetting) {
                     SCP_DEBUG(())("Waiting Qemu to be done resetting");
@@ -93,6 +110,15 @@ public:
                 SCP_DEBUG(())("Finished waiting for QEMU reset");
             }
         });
+    }
+
+    virtual void before_end_of_elaboration() override
+    {
+        QemuDevice::before_end_of_elaboration();
+        m_has_reset_out_targets = (reset_out.size() > 0);
+        if (m_has_reset_out_targets) {
+            reset_out.bind(m_reset_out_done);
+        }
     }
 
     virtual void end_of_elaboration() override
