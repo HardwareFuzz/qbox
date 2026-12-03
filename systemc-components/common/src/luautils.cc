@@ -6,7 +6,9 @@
 
 #include "luafile_tool.h"
 
+#include <cmath>
 #include <filesystem>
+#include <unordered_set>
 
 int lua_cci_get_val(lua_State* L)
 {
@@ -95,15 +97,19 @@ int gs::LuaFile_Tool::config(cci::cci_broker_handle a_broker, const char* a_conf
     case 0:
         break;
     case LUA_ERRSYNTAX:
+        lua_close(L);
         SCP_ERR(()) << "Syntax error reading config file: " << config_file_path;
         return 1;
     case LUA_ERRMEM:
+        lua_close(L);
         SCP_ERR(()) << "Error allocating memory to read config file: " << config_file_path;
         return 1;
     case LUA_ERRFILE:
+        lua_close(L);
         SCP_ERR(()) << "Error opening/reading the config file: " << config_file_path;
         return 1;
     default:
+        lua_close(L);
         SCP_ERR(()) << "Unknown error loading config file: " << config_file_path;
         return 1;
     }
@@ -141,6 +147,7 @@ int gs::LuaFile_Tool::config(cci::cci_broker_handle a_broker, const char* a_conf
         "    print('ERROR: ' .. og_fname .. ' Not found.')\n"
         "    os.exit(1)\n"
         "  end\n"
+        "  ret:close()\n"
         "  return fname\n"
         "end\n"
         "\n"
@@ -153,8 +160,12 @@ int gs::LuaFile_Tool::config(cci::cci_broker_handle a_broker, const char* a_conf
 
     // run
     if (luaL_dostring(L, config_loader.get())) {
-        SCP_ERR(()) << lua_tostring(L, -1);
+        const char* raw_err = lua_tostring(L, -1);
+        std::string err_msg = raw_err ? raw_err : "unknown Lua runtime error";
         lua_pop(L, 1); /* pop error message from the stack */
+        lua_close(L);
+        SCP_ERR(()) << err_msg;
+        return 1;
     }
 
     // traverse the environment table setting global variables as parameters
@@ -164,6 +175,7 @@ int gs::LuaFile_Tool::config(cci::cci_broker_handle a_broker, const char* a_conf
     error = setParamsFromLuaTable(a_broker, L, lua_gettop(L));
     if (error < 0) {
         SCP_INFO(()) << "Error loading lua config file: " << config_file_path;
+        lua_close(L);
         return error;
     }
     lua_close(L);
@@ -178,162 +190,151 @@ int gs::LuaFile_Tool::config(cci::cci_broker_handle a_broker, const char* a_conf
 
 int gs::LuaFile_Tool::setParamsFromLuaTable(cci::cci_broker_handle a_broker, lua_State* L, int t, char* level)
 {
-    /* start up */
-    const int MAX_NAME_SIZE = 1000;
-    static char static_key[MAX_NAME_SIZE];
-    static char* key;
-    // static char value[100]; // used only to convert LUA_TNUMBER
-    int should_inc_integer_index_count;
-    int integer_index_count = 0;
-    char* next_level;
-    if (level == NULL) {
-        key = static_key;
-        level = key;
-    }
+    std::unordered_set<const void*> active_tables;
+    const std::string init_prefix = (level && *level) ? std::string(level) : std::string();
 
-    /* test for overflow (hopefully unlikelly, so test only after it happens,
-     * for sanity) */
-    if (level - static_key > MAX_NAME_SIZE) {
-        static_key[MAX_NAME_SIZE - 1] = 0;
-        SCP_INFO(()) << "FATAL Error: parameter name too big (bigger then " << MAX_NAME_SIZE << "): " << static_key;
-    }
-
-    /* is it really a table? */
-    if (lua_type(L, t) != LUA_TTABLE) {
-        SCP_INFO(()) << "Error: argument is not a table";
-        return -1;
-    }
-
-    /* traverse table */
-    lua_pushnil(L); /* first key */
-
-    /* adjust t if relative index */
-    if (t < 0) --t;
-
-    while (lua_next(L, t) != 0) {
-        /* reset flag */
-        should_inc_integer_index_count = false;
-
-        /* set the key */
-        switch (lua_type(L, -2)) {
-        case LUA_TNUMBER:
-            // key must be integer values (ignore floating part)
-            // also convert from 1-based to 0-based indexes (decrement 1)
-            should_inc_integer_index_count = true;
-#ifdef __MINGW32__
-            next_level = level + __mingw_sprintf(level, "%lld", (long long)lua_tonumber(L, -2) - 1);
-#else
-            next_level = level + snprintf(level, MAX_NAME_SIZE - (level - static_key), "%lld",
-                                          (long long)lua_tonumber(L, -2) - 1);
-#endif
-            break;
-
-        case LUA_TSTRING:
-            // avoid using stpcpy as it is not defined in MSVS, use strcpy+length
-            // instead
-            next_level = strcpy(level, lua_tostring(L, -2));
-            next_level += strlen(level);
-            break;
-
-        default:
-            SCP_INFO(()) << "Error loading lua file: invalid key";
+    auto traverse = [&](auto&& self, int tbl_idx, const std::string& prefix) -> int {
+        /* is it really a table? */
+        if (lua_type(L, tbl_idx) != LUA_TTABLE) {
+            SCP_INFO(()) << "Error: argument is not a table";
             return -1;
         }
 
-        /* set key value in the database */
-        switch (lua_type(L, -1)) {
-        case LUA_TNUMBER:
-            // Avoid setting some Lua specific values as parameters
-            if (strcmp(key, "math.huge") == 0 || strcmp(key, "math.pi") == 0 || 0) {
-                if (GC_LUA_DEBUG)
-                    SCP_INFO(()) << "(" << lua_typename(L, lua_type(L, -1)) << ") " << key
-                                 << "   (ignored because it's Lua specific)";
-            } else {
-                double num = lua_tonumber(L, -1);
-                if ((floor(num) == num && num >= 0.0 && num < ldexp(1.0, 64))) {
-                    std::string keys = key;
-                    a_broker.set_preset_cci_value(rel(keys), cci::cci_value((uint64_t)num));
-                } else if (floor(num) == num && num >= -ldexp(1.0, 63) && num < ldexp(1.0, 63)) {
-                    std::string keys = key;
-                    a_broker.set_preset_cci_value(rel(keys), cci::cci_value((int64_t)num));
+        const void* tbl_ptr = lua_topointer(L, tbl_idx);
+        if (tbl_ptr && !active_tables.insert(tbl_ptr).second) {
+            if (GC_LUA_DEBUG) SCP_INFO(()) << "(table) " << prefix << "   (ignored to avoid cycle)";
+            return 0;
+        }
+
+        if (!lua_checkstack(L, 2)) {
+            SCP_INFO(()) << "Error loading lua file: Lua stack overflow";
+            if (tbl_ptr) active_tables.erase(tbl_ptr);
+            return -1;
+        }
+
+        int integer_index_count = 0;
+
+        /* traverse table */
+        lua_pushnil(L); /* first key */
+
+        /* adjust tbl_idx if relative index */
+        if (tbl_idx < 0) --tbl_idx;
+
+        while (lua_next(L, tbl_idx) != 0) {
+            bool should_inc_integer_index_count = false;
+            std::string key_part;
+
+            /* set the key */
+            switch (lua_type(L, -2)) {
+            case LUA_TNUMBER:
+                // key must be integer values (ignore floating part)
+                // also convert from 1-based to 0-based indexes (decrement 1)
+                should_inc_integer_index_count = true;
+                key_part = std::to_string((long long)lua_tonumber(L, -2) - 1);
+                break;
+
+            case LUA_TSTRING: {
+                const char* ks = lua_tostring(L, -2);
+                key_part = ks ? ks : "";
+                break;
+            }
+
+            default:
+                SCP_INFO(()) << "Error loading lua file: invalid key";
+                lua_pop(L, 2);
+                if (tbl_ptr) active_tables.erase(tbl_ptr);
+                return -1;
+            }
+
+            std::string full_key = prefix.empty() ? key_part : (prefix + "." + key_part);
+
+            /* set key value in the database */
+            switch (lua_type(L, -1)) {
+            case LUA_TNUMBER:
+                // Avoid setting some Lua specific values as parameters
+                if (full_key == "math.huge" || full_key == "math.pi") {
+                    if (GC_LUA_DEBUG)
+                        SCP_INFO(()) << "(" << lua_typename(L, lua_type(L, -1)) << ") " << full_key
+                                     << "   (ignored because it's Lua specific)";
                 } else {
-                    std::string keys = key;
-                    a_broker.set_preset_cci_value(rel(keys), cci::cci_value(num));
-                }
+                    double num = lua_tonumber(L, -1);
+                    if (std::floor(num) == num && num >= 0.0 && num < std::ldexp(1.0, 64)) {
+                        a_broker.set_preset_cci_value(rel(full_key), cci::cci_value((uint64_t)num));
+                    } else if (std::floor(num) == num && num >= -std::ldexp(1.0, 63) && num < std::ldexp(1.0, 63)) {
+                        a_broker.set_preset_cci_value(rel(full_key), cci::cci_value((int64_t)num));
+                    } else {
+                        a_broker.set_preset_cci_value(rel(full_key), cci::cci_value(num));
+                    }
 
-                if (GC_LUA_VERBOSE) {
-                    std::string keys = key;
-                    SCP_INFO(()) << "(SET " << lua_typename(L, lua_type(L, -1)) << ") " << rel(keys).c_str() << " = "
-                                 << cci::cci_value(num).to_json().c_str();
+                    if (GC_LUA_VERBOSE) {
+                        SCP_INFO(()) << "(SET " << lua_typename(L, lua_type(L, -1)) << ") " << rel(full_key).c_str()
+                                     << " = " << cci::cci_value(num).to_json().c_str();
+                    }
+                    if (should_inc_integer_index_count) ++integer_index_count;
                 }
-                if (should_inc_integer_index_count) ++integer_index_count;
-            }
-            break;
+                break;
 
-        case LUA_TBOOLEAN: {
-            std::string keys = key;
-            a_broker.set_preset_cci_value(rel(keys), cci::cci_value((bool)lua_toboolean(L, -1)));
-            if (GC_LUA_VERBOSE)
-                SCP_INFO(()) << "(SET " << lua_typename(L, lua_type(L, -1)) << ") " << rel(keys).c_str() << " = "
-                             << (lua_toboolean(L, -1) ? "true" : "false");
-            if (should_inc_integer_index_count) ++integer_index_count;
-            break;
-        }
-        case LUA_TSTRING:
-            // Avoid setting some Lua specific values as parameters
-            if (strcmp(key, "_VERSION") == 0 || strcmp(key, "package.cpath") == 0 ||
-                strcmp(key, "package.config") == 0 || strcmp(key, "package.path") == 0 || 0) {
-                if (GC_LUA_DEBUG)
-                    SCP_INFO(()) << "(" << lua_typename(L, lua_type(L, -1)) << ") " << key
-                                 << "   (ignored because it's Lua specific)";
-            } else {
-                std::string keys = key;
-                a_broker.set_preset_cci_value(rel(keys), cci::cci_value(std::string(lua_tostring(L, -1))));
+            case LUA_TBOOLEAN:
+                a_broker.set_preset_cci_value(rel(full_key), cci::cci_value((bool)lua_toboolean(L, -1)));
                 if (GC_LUA_VERBOSE)
-                    SCP_INFO(()) << "(SET " << lua_typename(L, lua_type(L, -1)) << ") " << rel(keys).c_str() << " = "
-                                 << lua_tostring(L, -1);
+                    SCP_INFO(()) << "(SET " << lua_typename(L, lua_type(L, -1)) << ") " << rel(full_key).c_str()
+                                 << " = " << (lua_toboolean(L, -1) ? "true" : "false");
                 if (should_inc_integer_index_count) ++integer_index_count;
-            }
-            break;
+                break;
 
-        case LUA_TTABLE:
-            // Avoid recursion on some tables
-            if (strcmp(key, "_G") == 0 || strcmp(key, "package.loaded") == 0 || strcmp(level, "__index") == 0) {
-                if (GC_LUA_DEBUG)
-                    SCP_INFO(()) << "(" << lua_typename(L, lua_type(L, -1)) << ") " << key
-                                 << "   (ignored to avoid recursion)";
-            } else {
-                if (GC_LUA_DEBUG) SCP_INFO(()) << "(table) " << key;
-                *next_level++ = '.';
-                // CS
-                // int int_index_count =
-                setParamsFromLuaTable(a_broker, L, -1, next_level);
-                // CS
-                // if (int_index_count > 0) {
-                // sprintf(value, "%d", int_index_count);
-                // mApi->setInitValue((std::string(key).substr(0, next_level-key) +
-                // "init_size").c_str(), value); if (GC_LUA_VERBOSE) fprintf(stderr,
-                // "(SET number) %s = %s\n", (std::string(key).substr(0,
-                // next_level-key) + "init_size").c_str(), value);
-                //}
-            }
-            break;
+            case LUA_TSTRING:
+                // Avoid setting some Lua specific values as parameters
+                if (full_key == "_VERSION" || full_key == "package.cpath" || full_key == "package.config" ||
+                    full_key == "package.path") {
+                    if (GC_LUA_DEBUG)
+                        SCP_INFO(()) << "(" << lua_typename(L, lua_type(L, -1)) << ") " << full_key
+                                     << "   (ignored because it's Lua specific)";
+                } else {
+                    a_broker.set_preset_cci_value(rel(full_key), cci::cci_value(std::string(lua_tostring(L, -1))));
+                    if (GC_LUA_VERBOSE)
+                        SCP_INFO(()) << "(SET " << lua_typename(L, lua_type(L, -1)) << ") " << rel(full_key).c_str()
+                                     << " = " << lua_tostring(L, -1);
+                    if (should_inc_integer_index_count) ++integer_index_count;
+                }
+                break;
 
-        case LUA_TFUNCTION:
-        case LUA_TNIL:
-        case LUA_TUSERDATA:
-        case LUA_TTHREAD:
-        case LUA_TLIGHTUSERDATA:
-        default:
-            // Ignore other types
-            if (GC_LUA_DEBUG) SCP_INFO(()) << "(" << lua_typename(L, lua_type(L, -1)) << ") " << key;
+            case LUA_TTABLE:
+                // Avoid recursion on some tables
+                if (full_key == "_G" || full_key == "package.loaded" || key_part == "__index") {
+                    if (GC_LUA_DEBUG)
+                        SCP_INFO(()) << "(" << lua_typename(L, lua_type(L, -1)) << ") " << full_key
+                                     << "   (ignored to avoid recursion)";
+                } else {
+                    if (GC_LUA_DEBUG) SCP_INFO(()) << "(table) " << full_key;
+                    int rc = self(self, -1, full_key);
+                    if (rc < 0) {
+                        lua_pop(L, 2);
+                        if (tbl_ptr) active_tables.erase(tbl_ptr);
+                        return rc;
+                    }
+                }
+                break;
+
+            case LUA_TFUNCTION:
+            case LUA_TNIL:
+            case LUA_TUSERDATA:
+            case LUA_TTHREAD:
+            case LUA_TLIGHTUSERDATA:
+            default:
+                // Ignore other types
+                if (GC_LUA_DEBUG) SCP_INFO(()) << "(" << lua_typename(L, lua_type(L, -1)) << ") " << full_key;
+                break;
+            }
+
+            /* removes 'value'; keeps 'key' for next iteration */
+            lua_pop(L, 1);
         }
 
-        /* removes 'value'; keeps 'key' for next iteration */
-        lua_pop(L, 1);
-    }
+        if (tbl_ptr) active_tables.erase(tbl_ptr);
+        return integer_index_count;
+    };
 
-    return integer_index_count;
+    return traverse(traverse, t, init_prefix);
 }
 
 void gs::LuaFile_Tool::set_g_vars_from_cmdline(lua_State* L, const key_val_args& a_lua_globalvars)
