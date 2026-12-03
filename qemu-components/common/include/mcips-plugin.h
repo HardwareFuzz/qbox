@@ -34,7 +34,7 @@ private:
     };
 
     uint64_t m_global_quantum; // quantum in nanoseconds; used as the instruction count limit
-    int m_num_vcpus{ 0 };      // cached CPU count (set in end_of_elaboration, may grow in vcpu_init)
+    std::atomic<unsigned> m_num_vcpus{ 0 }; // cached CPU count (set in end_of_elaboration, may grow in vcpu_init)
     void* m_time_handle;       // handle returned by QEMU to let us control time
     sc_core::sc_sync_window<sc_core::sc_sync_policy_tlm_quantum> m_sync_sc; // SystemC sync window
     sc_core::sc_sync_window<sc_core::sc_sync_policy_tlm_quantum>::window
@@ -98,7 +98,14 @@ public:
      */
     void idle_tick_method()
     {
+        if (m_shutdown.load(std::memory_order_acquire)) {
+            return;
+        }
+
         std::unique_lock<std::mutex> lock(m_mcips_mutex);
+        if (m_shutdown.load(std::memory_order_acquire)) {
+            return;
+        }
 
         // Watchdog recovery: kicked by get_qemu_clock when m_qemu_time has been frozen >1s wall.
         // If qemu_time hasn't advanced since the last tick, bump it by one quantum so the iothread's
@@ -112,8 +119,10 @@ public:
                 active->cpu_time += m_quantum;
                 set_systemc_window();
                 m_idle_tick.notify(m_quantum);
+                m_wd_last_tick_qemu_time = qemu_time_now(active);
+            } else {
+                m_wd_last_tick_qemu_time = current_qemu_time;
             }
-            m_wd_last_tick_qemu_time = current_qemu_time;
         }
     }
 
@@ -140,7 +149,10 @@ public:
             std::this_thread::yield();
         }
 
-        detach_sync_window();
+        {
+            std::lock_guard<std::mutex> lock(m_mcips_mutex);
+            detach_sync_window();
+        }
     }
 
     ~McipsPlugin() { shutdown_cleanup(); }
@@ -168,7 +180,8 @@ public:
             SCP_FATAL(()) << "Window must be attached before calling async_set_window()";
             sc_assert(false);
         }
-        m_num_vcpus = m_inst.plugin_api().qemu_plugin_num_vcpus();
+        const int num_vcpus = m_inst.plugin_api().qemu_plugin_num_vcpus();
+        m_num_vcpus.store(num_vcpus > 0 ? static_cast<unsigned>(num_vcpus) : 0u, std::memory_order_release);
         m_sync_sc.register_sync_cb(std::bind(&McipsPlugin::receive_window_cb, this, std::placeholders::_1));
 
         /* Every callback is registered directly with the plugin API as a
@@ -220,6 +233,10 @@ public:
     /** @brief Helper function to get vCPU time structure from scoreboard */
     vCPUTime* get_vcpu(unsigned int cpu_index)
     {
+        const unsigned n = m_num_vcpus.load(std::memory_order_acquire);
+        if (!m_vcpus_scoreboard || cpu_index >= n) {
+            return nullptr;
+        }
         return reinterpret_cast<vCPUTime*>(
             m_inst.plugin_api().qemu_plugin_scoreboard_find(m_vcpus_scoreboard, cpu_index));
     }
@@ -247,11 +264,19 @@ public:
             return false;
         }
 
-        const unsigned int n = static_cast<unsigned int>(m_inst.plugin_api().qemu_plugin_num_vcpus());
+        if (!m_vcpus_scoreboard) {
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lock(m_mcips_mutex);
+        const int num_vcpus = m_inst.plugin_api().qemu_plugin_num_vcpus();
+        const unsigned int n = num_vcpus > 0 ? static_cast<unsigned int>(num_vcpus) : 0u;
         if (cpu_index >= n) {
             return false;
         }
-        if (n > static_cast<unsigned int>(m_num_vcpus)) m_num_vcpus = static_cast<int>(n);
+        if (n > m_num_vcpus.load(std::memory_order_relaxed)) {
+            m_num_vcpus.store(n, std::memory_order_release);
+        }
 
         vCPUTime* vcpu = get_vcpu(cpu_index);
         if (!vcpu) {
@@ -272,7 +297,9 @@ public:
     /** @brief Time represented by the in-flight instructions in delta_insn. */
     static sc_core::sc_time cpu_delta_time(const vCPUTime* vcpu)
     {
-        sc_assert(vcpu && "cpu_delta_time called with null vCPU");
+        if (!vcpu || vcpu->insn_per_second == 0) {
+            return sc_core::SC_ZERO_TIME;
+        }
         return sc_core::sc_time(static_cast<double>(vcpu->delta_insn) / vcpu->insn_per_second, sc_core::SC_SEC);
     }
 
@@ -307,9 +334,10 @@ public:
         vCPUTime* slowest_cpu = nullptr;
         sc_core::sc_time min_time = sc_core::SC_ZERO_TIME;
 
-        for (int i = 0; i < m_num_vcpus; i++) {
+        const unsigned n = m_num_vcpus.load(std::memory_order_acquire);
+        for (unsigned i = 0; i < n; i++) {
             auto* vcpu = get_vcpu(i);
-            if (vcpu->cpu_execution_status == IDLE) continue;
+            if (!vcpu || vcpu->cpu_execution_status == IDLE) continue;
 
             const sc_core::sc_time current_cpu_time = cpu_time_now(vcpu);
             if (!slowest_cpu || current_cpu_time < min_time) {
@@ -327,9 +355,10 @@ public:
      */
     vCPUTime* select_active_vcpu()
     {
-        for (int i = 0; i < m_num_vcpus; i++) {
+        const unsigned n = m_num_vcpus.load(std::memory_order_acquire);
+        for (unsigned i = 0; i < n; i++) {
             vCPUTime* vcpu = get_vcpu(i);
-            if (vcpu->cpu_execution_status != IDLE) {
+            if (vcpu && vcpu->cpu_execution_status != IDLE) {
                 m_active_vcpu.store(vcpu, std::memory_order_release);
                 SCP_DEBUG(()) << "cpu_" << vcpu->index << " is the new active cpu";
                 return vcpu;
@@ -356,9 +385,10 @@ public:
     /** @brief Resume paused CPUs that are still within the allowed time limit. m_mcips_mutex must be held. */
     void resume_if_behind(const vCPUTime* active, sc_core::sc_time current_qemu_time, sc_core::sc_time threshold)
     {
-        for (int i = 0; i < m_num_vcpus; i++) {
+        const unsigned n = m_num_vcpus.load(std::memory_order_acquire);
+        for (unsigned i = 0; i < n; i++) {
             auto* vcpu = get_vcpu(i);
-            if (vcpu->cpu_execution_status != PAUSED) continue;
+            if (!vcpu || vcpu->cpu_execution_status != PAUSED) continue;
             const sc_core::sc_time vcpu_time = cpu_time_now(vcpu);
             if ((vcpu == active && current_qemu_time <= threshold) ||
                 (vcpu != active && vcpu_time <= current_qemu_time)) {
@@ -491,9 +521,13 @@ public:
         if (m_shutdown.load(std::memory_order_acquire)) return;
 
         const int current = m_inst.plugin_api().qemu_plugin_num_vcpus();
-        if (current > m_num_vcpus) m_num_vcpus = current;
+        const unsigned cur_u = current > 0 ? static_cast<unsigned>(current) : 0u;
+        if (cur_u > m_num_vcpus.load(std::memory_order_relaxed)) {
+            m_num_vcpus.store(cur_u, std::memory_order_release);
+        }
 
         vCPUTime* vcpu = get_vcpu(cpu_index);
+        if (!vcpu) return;
         vcpu->index = cpu_index;
         if (vcpu->insn_per_second == 0) {
             vcpu->insn_per_second = 1'000'000'000;
@@ -514,17 +548,26 @@ public:
      * Adds the time used, pauses/resumes CPUs as needed, and sends a new window.
      * Takes and releases m_mcips_mutex inside.
      */
-    void cpu_end_delta_quota(vCPUTime* vcpu)
+    void cpu_end_delta_quota(vCPUTime* vcpu, bool require_quota = false)
     {
+        if (!vcpu || m_shutdown.load(std::memory_order_acquire)) {
+            return;
+        }
+
         std::lock_guard<std::mutex> lock(m_mcips_mutex);
 
-        if (vcpu->cpu_execution_status != RUNNING) {
+        if (m_shutdown.load(std::memory_order_acquire) || vcpu->cpu_execution_status != RUNNING) {
+            return;
+        }
+        if (require_quota && vcpu->delta_insn < m_global_quantum) {
             return;
         }
 
         const sc_core::sc_time delta_time = cpu_delta_time(vcpu);
         const auto* active = m_active_vcpu.load(std::memory_order_relaxed);
-        sc_assert(active && "cpu_end_delta_quota called but no active CPU");
+        if (!active) {
+            return;
+        }
 
         const sc_core::sc_time old_qemu_time = m_qemu_time;
         if (active == vcpu) {
@@ -545,12 +588,9 @@ public:
         if (m_shutdown.load(std::memory_order_acquire)) return;
 
         vCPUTime* vcpu = get_vcpu(cpu_index);
-        if (vcpu->cpu_execution_status != RUNNING) {
-            return;
-        }
+        if (!vcpu) return;
 
-        sc_assert(vcpu->delta_insn >= m_global_quantum && "TB exec condition fired but quota not met");
-        cpu_end_delta_quota(vcpu);
+        cpu_end_delta_quota(vcpu, true);
     }
 
     /** @brief Called when QEMU translates a block, adds instruction counting and quota check. */
@@ -587,6 +627,7 @@ public:
         std::lock_guard<std::mutex> lock(m_mcips_mutex);
         SCP_DEBUG(()) << "vcpu_idle callback for cpu_" << cpu_index;
         vCPUTime* vcpu = get_vcpu(cpu_index);
+        if (!vcpu) return;
 
         switch (vcpu->cpu_execution_status) {
         case RUNNING: {
@@ -654,6 +695,7 @@ public:
         std::lock_guard<std::mutex> lock(m_mcips_mutex);
         SCP_DEBUG(()) << "vcpu_resume callback for cpu_" << cpu_index;
         vCPUTime* vcpu = get_vcpu(cpu_index);
+        if (!vcpu) return;
 
         switch (vcpu->cpu_execution_status) {
         case IDLE: {
@@ -779,17 +821,19 @@ public:
      */
     std::string get_mcips_status_json()
     {
+        std::lock_guard<std::mutex> lock(m_mcips_mutex);
         auto active = m_active_vcpu.load(std::memory_order_relaxed);
         std::ostringstream os;
 
-        const uint64_t qemu_time = static_cast<uint64_t>(qemu_time_now().to_seconds() * NSEC_IN_ONE_SEC);
+        const uint64_t qemu_time = static_cast<uint64_t>(qemu_time_now(active).to_seconds() * NSEC_IN_ONE_SEC);
+        const unsigned n = m_num_vcpus.load(std::memory_order_acquire);
 
         os << "{" << "\"name\":\"" << name() << "\"," << "\"qemu_time\":\"" << qemu_time << " ns\","
-           << "\"n_cpus\":" << m_num_vcpus << ","
+           << "\"n_cpus\":" << n << ","
            << "\"active_vcpu_index\":" << (active ? static_cast<int64_t>(active->index) : -1) << "," << "\"vcpus\":[";
 
         bool first = true;
-        for (int i = 0; i < m_num_vcpus; i++) {
+        for (unsigned i = 0; i < n; i++) {
             auto* vcpu = get_vcpu(i);
             if (!vcpu) continue;
 
