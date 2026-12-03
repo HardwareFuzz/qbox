@@ -54,7 +54,7 @@ public:
 
             for (auto v : vs) {
                 for (int i = 0; i < this->size(); i++) {
-                    if (auto t = dynamic_cast<TargetSignalSocketProxy<bool>*>(this->operator[](i))) {
+                    if (auto t = dynamic_cast<TargetSignalSocketProxy<T>*>(this->operator[](i))) {
                         SCP_DEBUG(())("Writing {} to {}", v, t->get_parent().name());
                     }
                     this->operator[](i)->write(v);

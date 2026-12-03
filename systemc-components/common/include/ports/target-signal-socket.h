@@ -29,12 +29,12 @@ public:
 protected:
     TargetSignalSocket<T>& m_parent;
 
-    T m_val;
+    T m_val{};
     ValueChangedCallback m_cb;
     gs::async_event m_ev;
 
 public:
-    TargetSignalSocketProxy(TargetSignalSocket<T>& parent): m_parent(parent), m_cb(nullptr), m_ev(false) {}
+    TargetSignalSocketProxy(TargetSignalSocket<T>& parent): m_parent(parent), m_val{}, m_cb(nullptr), m_ev(false) {}
 
     void register_value_changed_cb(const ValueChangedCallback& cb) { m_cb = cb; }
 

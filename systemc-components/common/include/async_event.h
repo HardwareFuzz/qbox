@@ -12,6 +12,7 @@
 
 #include <systemc>
 #include <tlm>
+#include <algorithm>
 #include <thread>
 #include <mutex>
 
@@ -50,10 +51,11 @@ public:
         if (tid == std::this_thread::get_id()) {
             sc_core::sc_event::notify(delay);
         } else {
-            mutex.lock();
-            m_delay = delay;
-            outstanding = true;
-            mutex.unlock();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                m_delay = outstanding ? std::min(m_delay, delay) : delay;
+                outstanding = true;
+            }
             async_request_update();
 #ifndef SC_HAS_SUSPENDING
             sc_core::sc_internal_async_wakeup();
@@ -120,7 +122,8 @@ private:
     void start_of_simulation()
     {
         // we should be in SystemC thread
-        if (outstanding) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (outstanding || attach_pending_state != none) {
             request_update();
         }
     }
