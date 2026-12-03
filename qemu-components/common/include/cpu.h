@@ -165,7 +165,8 @@ protected:
     std::shared_ptr<gs::tlm_quantumkeeper_extended> m_qk;
     std::atomic<bool> m_finished = false;
     std::atomic<bool> m_started = false;
-    enum { none, start_reset, hold_reset, finish_reset } m_resetting = none;
+    enum ResetState { none, start_reset, hold_reset, finish_reset };
+    std::atomic<ResetState> m_resetting{ none };
     gs::async_event m_start_reset_done_ev;
 
     std::mutex m_can_delete;
@@ -203,11 +204,12 @@ protected:
      */
     qemu::Cpu::AsyncJobFn make_tracked_async_job(qemu::Cpu::AsyncJobFn job)
     {
+        if (!job) return {};
         {
             std::lock_guard<std::mutex> lock(m_async_work_mutex);
+            if (m_finished) return {}; // already shutting down
             m_async_work_outstanding++;
         }
-        if (m_finished) return {}; // already shutting down
         return [this, job = std::move(job)]() mutable {
             /*
              * If the CPU is already shutting down (m_finished set by
@@ -216,7 +218,7 @@ protected:
              * halted/unplugged), and skipping lets the destructor's wait_for
              * exit immediately rather than burning the full timeout per CPU.
              */
-            if (!m_finished) {
+            if (!m_finished && job) {
                 job();
             }
             {
@@ -570,8 +572,11 @@ public:
     // This gives time for QEMU to exit etc.
     void end_of_simulation() override
     {
-        if (m_finished) return;
-        m_finished = true; // assert before taking lock (for co-routines too)
+        {
+            std::lock_guard<std::mutex> lock(m_async_work_mutex);
+            if (m_finished) return;
+            m_finished = true; // assert before taking lock (for co-routines too)
+        }
 
         if (!m_cpu.valid()) {
             /* CPU hasn't been created yet */
@@ -674,12 +679,14 @@ public:
         if (val) {
             if (m_resetting != none) return; // dont double reset!
             SCP_WARN(())("Start reset");
-            m_resetting = start_reset;
-            m_cpu.async_safe_run(make_tracked_async_job([this] {
+            auto tracked = make_tracked_async_job([this] {
                 m_cpu.reset(true);
                 m_resetting = hold_reset;
                 m_start_reset_done_ev.async_notify();
-            })); // start the reset (which will pause the CPU)
+            });
+            if (!tracked) return;
+            m_resetting = start_reset;
+            m_cpu.async_safe_run(std::move(tracked)); // start the reset (which will pause the CPU)
         } else {
             if (m_resetting == none) return; // dont finish a finished reset!
             while (m_resetting == start_reset) {
@@ -814,7 +821,9 @@ public:
     /* expose async run interface for DMI invalidation */
     virtual void initiator_async_run(qemu::Cpu::AsyncJobFn job) override
     {
-        if (!m_finished) m_cpu.async_run(make_tracked_async_job(std::move(job)));
+        if (auto tracked = make_tracked_async_job(std::move(job))) {
+            m_cpu.async_run(std::move(tracked));
+        }
     }
 };
 
@@ -854,8 +863,8 @@ inline void QemuCpu::QuantumKeeperSync::on_before_end_of_elaboration()
 
 inline void QemuCpu::QuantumKeeperSync::on_end_of_simulation()
 {
-    m_qemu_cpu.m_deadline_timer->del();
-    m_qemu_cpu.m_qk->stop();
+    if (m_qemu_cpu.m_deadline_timer) m_qemu_cpu.m_deadline_timer->del();
+    if (m_qemu_cpu.m_qk) m_qemu_cpu.m_qk->stop();
     /* Unblock the CPU thread if it's sleeping */
     m_qemu_cpu.set_signaled();
 }
@@ -863,18 +872,19 @@ inline void QemuCpu::QuantumKeeperSync::on_end_of_simulation()
 inline void QemuCpu::QuantumKeeperSync::on_destroy()
 {
     while (!m_qemu_cpu.m_can_delete.try_lock()) {
-        m_qemu_cpu.m_qk->stop();
+        if (m_qemu_cpu.m_qk) m_qemu_cpu.m_qk->stop();
     }
+    m_qemu_cpu.m_can_delete.unlock();
 }
 
 inline void QemuCpu::QuantumKeeperSync::on_halt_pre(bool val)
 {
     if (val) {
-        m_qemu_cpu.m_deadline_timer->del();
-        m_qemu_cpu.m_qk->stop();
+        if (m_qemu_cpu.m_deadline_timer) m_qemu_cpu.m_deadline_timer->del();
+        if (m_qemu_cpu.m_qk) m_qemu_cpu.m_qk->stop();
     } else {
-        m_qemu_cpu.m_qk->start();
-        m_qemu_cpu.rearm_deadline_timer();
+        if (m_qemu_cpu.m_qk) m_qemu_cpu.m_qk->start();
+        if (m_qemu_cpu.m_deadline_timer) m_qemu_cpu.rearm_deadline_timer();
     }
 }
 
