@@ -20,6 +20,7 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
+#include <mutex>
 
 #include <scp/report.h>
 
@@ -53,6 +54,7 @@ private:
 
     // Flag to signal end of operation to receive thread
     std::atomic<bool> m_stop_rcv_thread = false;
+    std::mutex m_sock_mutex;
 
     const std::chrono::milliseconds m_retry_delay = std::chrono::milliseconds(100);
 
@@ -92,7 +94,10 @@ public:
         if (m_rcv_thread.joinable()) m_rcv_thread.join();
 
         asio::error_code ignored_error;
-        m_asio_socket.close(ignored_error);
+        {
+            std::lock_guard<std::mutex> lock(m_sock_mutex);
+            m_asio_socket.close(ignored_error);
+        }
         m_acceptor.close(ignored_error);
     }
 
@@ -120,7 +125,17 @@ public:
         }
 
         try {
-            port = static_cast<unsigned short>(std::stoi(param_port));
+            size_t pos = 0;
+            long parsed_port = std::stol(param_port, &pos);
+            if (pos != param_port.size()) {
+                SCP_ERR(()) << "Invalid port: " << param_port << " (trailing characters)";
+                return false;
+            }
+            if (parsed_port < 0 || parsed_port > 65535) {
+                SCP_ERR(()) << "Port out of range (0-65535): " << param_port;
+                return false;
+            }
+            port = static_cast<unsigned short>(parsed_port);
         } catch (const std::invalid_argument& e) {
             SCP_ERR(()) << "Invalid port: " << param_port << " (not a number)";
             return false;
@@ -160,54 +175,65 @@ public:
         m_acceptor.set_option(asio::socket_base::reuse_address(true), ec);
         if (ec) {
             SCP_ERR(()) << "Failed to set reuse_address option: " << ec.message();
-            m_acceptor.close();
+            asio::error_code close_ec;
+            m_acceptor.close(close_ec);
             return;
         }
 
         m_acceptor.bind(m_local_endpoint, ec);
         if (ec) {
             SCP_ERR(()) << "Failed to bind acceptor: " << ec.message();
-            m_acceptor.close();
+            asio::error_code close_ec;
+            m_acceptor.close(close_ec);
             return;
         }
 
         m_acceptor.listen(m_tcp_backlog, ec);
         if (ec) {
             SCP_ERR(()) << "Failed to listen on acceptor: " << ec.message();
-            m_acceptor.close();
+            asio::error_code close_ec;
+            m_acceptor.close(close_ec);
             return;
         }
 
         m_acceptor.non_blocking(true, ec);
         if (ec) {
             SCP_ERR(()) << "Failed to set acceptor to non-blocking: " << ec.message();
-            m_acceptor.close();
+            asio::error_code close_ec;
+            m_acceptor.close(close_ec);
             return;
         }
     }
 
     void writefn(tlm::tlm_generic_payload& txn, sc_core::sc_time& t)
     {
-        while (!m_asio_socket.is_open()) {
+        uint8_t* data = txn.get_data_ptr();
+        size_t bytes_to_send = txn.get_streaming_width();
+        if (bytes_to_send == 0 || data == nullptr) {
+            return;
+        }
+
+        while (!m_stop_rcv_thread) {
+            {
+                std::lock_guard<std::mutex> lock(m_sock_mutex);
+                if (m_asio_socket.is_open()) {
+                    asio::error_code ec;
+                    size_t bytes_transferred = asio::write(m_asio_socket, asio::buffer(data, bytes_to_send), ec);
+                    if (ec || (bytes_transferred != bytes_to_send)) {
+                        if (p_nowait) {
+                            SCP_WARN(())("(Non blocking) socket closed");
+                        } else {
+                            SCP_WARN(())("(Blocking) socket closed.");
+                        }
+                    }
+                    return;
+                }
+            }
             if (p_nowait) {
                 return;
             }
             SCP_WARN(()) << "waiting for socket connection on IP address: " << p_address.get_value();
             std::this_thread::sleep_for(m_retry_delay);
-        }
-
-        asio::error_code ec;
-
-        uint8_t* data = txn.get_data_ptr();
-        size_t bytes_to_send = txn.get_streaming_width();
-        size_t bytes_transferred = asio::write(m_asio_socket, asio::buffer(data, bytes_to_send), ec);
-        if (ec || (bytes_transferred != bytes_to_send)) {
-            if (p_nowait) {
-                SCP_WARN(())("(Non blocking) socket closed");
-                return;
-            } else {
-                SCP_WARN(())("(Blocking) socket closed.");
-            }
         }
     }
 
@@ -220,20 +246,22 @@ public:
         }
     }
 
-    void configure_socket()
+    bool configure_socket(tcp::socket& sock)
     {
         asio::error_code ec;
 
-        m_asio_socket.non_blocking(true, ec);
+        sock.non_blocking(true, ec);
         if (ec) {
-            SCP_FATAL(()) << " Failed to set non blocking mode: " << ec.message();
+            SCP_WARN(()) << "Failed to set non blocking mode: " << ec.message();
+            return false;
         }
 
         // Disable Nagle's Algorithm
-        m_asio_socket.set_option(asio::ip::tcp::no_delay(true));
+        sock.set_option(asio::ip::tcp::no_delay(true), ec);
         if (ec) {
-            SCP_FATAL(()) << " Failed to disable Nagle's Algorithm: " << ec.message();
+            SCP_WARN(()) << "Failed to disable Nagle's Algorithm: " << ec.message();
         }
+        return true;
     }
 
     void do_receive()
@@ -243,13 +271,33 @@ public:
         while (!m_stop_rcv_thread) {
             if (p_server) {
                 // Server mode
-                m_acceptor.accept(m_asio_socket, ec);
+                tcp::socket new_socket(m_io_context);
+                m_acceptor.accept(new_socket, ec);
                 switch (ec.value()) {
                 case 0: // Success
-                    configure_socket();
-                    SCP_DEBUG(()) << "Accepted connection from " << m_asio_socket.remote_endpoint().address() << ":"
-                                  << m_asio_socket.remote_endpoint().port();
+                {
+                    if (!configure_socket(new_socket)) {
+                        asio::error_code close_ec;
+                        new_socket.close(close_ec);
+                        std::this_thread::sleep_for(m_retry_delay);
+                        break;
+                    }
+                    asio::error_code ep_ec;
+                    auto ep = new_socket.remote_endpoint(ep_ec);
+                    if (!ep_ec) {
+                        SCP_DEBUG(()) << "Accepted connection from " << ep.address() << ":" << ep.port();
+                    }
+                    std::lock_guard<std::mutex> lock(m_sock_mutex);
+                    if (!m_stop_rcv_thread) {
+                        asio::error_code close_ec;
+                        m_asio_socket.close(close_ec);
+                        m_asio_socket = std::move(new_socket);
+                    } else {
+                        asio::error_code close_ec;
+                        new_socket.close(close_ec);
+                    }
                     break;
+                }
                 case asio::error::would_block:
                     SCP_INFO(()) << "Accept failed for non blocking:" << ec.message();
                     std::this_thread::sleep_for(m_retry_delay);
@@ -261,19 +309,40 @@ public:
                 }
             } else if (!p_server) {
                 // Client mode
-                m_asio_socket.connect(m_local_endpoint, ec);
+                tcp::socket new_socket(m_io_context);
+                new_socket.connect(m_local_endpoint, ec);
                 if (!ec) {
-                    configure_socket();
+                    if (!configure_socket(new_socket)) {
+                        asio::error_code close_ec;
+                        new_socket.close(close_ec);
+                        std::this_thread::sleep_for(m_retry_delay);
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> lock(m_sock_mutex);
+                    if (!m_stop_rcv_thread) {
+                        asio::error_code close_ec;
+                        m_asio_socket.close(close_ec);
+                        m_asio_socket = std::move(new_socket);
+                    } else {
+                        asio::error_code close_ec;
+                        new_socket.close(close_ec);
+                    }
                 } else {
                     SCP_INFO(()) << "failed to connect to " << m_local_endpoint.address() << ":"
                                  << m_local_endpoint.port() << " " << ec.message();
-                    m_asio_socket.close();
+                    asio::error_code close_ec;
+                    new_socket.close(close_ec);
                     std::this_thread::sleep_for(m_retry_delay);
                     continue;
                 }
             }
 
-            if (m_asio_socket.is_open()) receive_loop();
+            bool is_open = false;
+            {
+                std::lock_guard<std::mutex> lock(m_sock_mutex);
+                is_open = m_asio_socket.is_open();
+            }
+            if (is_open) receive_loop();
         }
 
         SCP_DEBUG(()) << "Leaving receive thread";
@@ -281,25 +350,30 @@ public:
 
     void receive_loop()
     {
-        asio::error_code ec;
-
-        while (!m_stop_rcv_thread && m_asio_socket.is_open()) {
-            size_t read_count = m_asio_socket.read_some(asio::buffer(m_buffer), ec);
-            switch (ec.value()) {
-            case 0: // Success
+        while (!m_stop_rcv_thread) {
+            asio::error_code ec;
+            size_t read_count = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_sock_mutex);
+                if (!m_asio_socket.is_open()) {
+                    break;
+                }
+                read_count = m_asio_socket.read_some(asio::buffer(m_buffer), ec);
+                if (ec && ec != asio::error::would_block && ec != asio::error::try_again) {
+                    asio::error_code close_ec;
+                    m_asio_socket.close(close_ec);
+                }
+            }
+            if (!ec) {
                 if (!m_stop_rcv_thread) forward_incoming_data(read_count);
-                break;
-            case asio::error::would_block:
+            } else if (ec == asio::error::would_block || ec == asio::error::try_again) {
                 // Retry reading after a short delay
                 std::this_thread::sleep_for(m_retry_delay);
-                break;
-            case asio::error::eof:
+            } else if (ec == asio::error::eof) {
                 SCP_DEBUG(()) << "Remote endpoint disconnected";
-                m_asio_socket.close();
                 break;
-            default:
+            } else {
                 SCP_WARN(()) << "Read failed: " << ec.message();
-                m_asio_socket.close();
                 break;
             }
         }
