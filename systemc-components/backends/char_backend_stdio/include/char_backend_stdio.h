@@ -21,6 +21,7 @@
 #include <signal.h>
 #include <regex>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 
 // TODO convert scp warn to scp fatal
@@ -151,7 +152,9 @@ private:
     static void set_raw_mode()
     {
         console_mode_t tty;
-        tcgetattr(stdin_fd, &tty);
+        if (tcgetattr(stdin_fd, &tty) != 0) {
+            return;
+        }
         if (!old_console_mode_valid) {
             old_console_mode = tty;
             old_console_mode_valid = true;
@@ -163,7 +166,9 @@ private:
     static void set_default_mode()
     {
         console_mode_t tty;
-        tcgetattr(stdin_fd, &tty);
+        if (tcgetattr(stdin_fd, &tty) != 0) {
+            return;
+        }
         tty.c_lflag |= ECHO | ICANON | IEXTEN;
         tcsetattr(stdin_fd, TCSANOW, &tty);
     }
@@ -215,15 +220,37 @@ public:
     std::string& rtrim(std::string& s)
     {
         const char* t = "\n\r\f\v";
-        s.erase(s.find_last_not_of(t) + 1);
+        const auto pos = s.find_last_not_of(t);
+        if (pos == std::string::npos) {
+            s.clear();
+        } else {
+            s.erase(pos + 1);
+        }
         return s;
     }
     std::string getecmdstr(const std::string& cmd)
     {
-        return ecmd.substr(cmd.length(), ecmd.find_first_of("\n") - cmd.length());
+        const auto nl = ecmd.find_first_of("\n");
+        if (nl == std::string::npos) {
+            return ecmd.substr(cmd.length());
+        }
+        return (nl > cmd.length()) ? ecmd.substr(cmd.length(), nl - cmd.length()) : std::string();
+    }
+    void drop_ecmd_line()
+    {
+        const auto nl = ecmd.find_first_of("\n");
+        if (nl == std::string::npos) {
+            ecmd.clear();
+        } else {
+            ecmd.erase(0, nl + 1);
+        }
     }
     void process()
     {
+        if (ecmd.empty()) {
+            processing = false;
+            return;
+        }
         processing = true;
         expect_process();
     }
@@ -237,35 +264,55 @@ public:
         do {
             if (ecmd.substr(0, expectstr.length()) == expectstr) {
                 std::string str = getecmdstr(expectstr);
-                std::regex restr(str);
-                if (std::regex_search(line, restr)) {
-                    SCP_WARN(())("Found expect string {}", rtrim(line));
-                    ecmd.erase(0, ecmd.find_first_of("\n"));
-                    if (ecmd != "") ecmd.erase(0, 1);
-                    if (ecmd.substr(0, expectstr.length()) == expectstr) break;
+                try {
+                    std::regex restr(str);
+                    if (std::regex_search(line, restr)) {
+                        SCP_WARN(())("Found expect string {}", rtrim(line));
+                        drop_ecmd_line();
+                        if (ecmd.substr(0, expectstr.length()) == expectstr) break;
+                        continue;
+                    }
+                } catch (const std::regex_error& e) {
+                    SCP_WARN(())("Invalid expect regex '{}': {}", str, e.what());
+                    drop_ecmd_line();
                     continue;
                 }
             }
             if (ecmd.substr(0, sendstr.length()) == sendstr) {
-                SCP_WARN(())("Sending expect string {}", getecmdstr(sendstr));
-                for (char c : getecmdstr(sendstr)) {
+                const std::string payload = getecmdstr(sendstr);
+                SCP_WARN(())("Sending expect string {}", payload);
+                for (char c : payload) {
                     enqueue(c);
                 }
                 enqueue('\n');
-                ecmd.erase(0, ecmd.find_first_of("\n"));
-                if (ecmd != "") ecmd.erase(0, 1);
+                drop_ecmd_line();
                 continue;
             }
             if (ecmd.substr(0, waitstr.length()) == waitstr) {
-                SCP_WARN(())("Expect waiting {}s", getecmdstr(waitstr));
+                const std::string wait_arg = getecmdstr(waitstr);
+                double delay_s = -1.0;
+                bool valid = false;
+                try {
+                    size_t parsed = 0;
+                    delay_s = std::stod(wait_arg, &parsed);
+                    valid = (parsed == wait_arg.size() && std::isfinite(delay_s) && delay_s >= 0.0);
+                } catch (const std::exception&) {
+                    valid = false;
+                }
+                drop_ecmd_line();
+                if (!valid) {
+                    SCP_WARN(())("Invalid expect wait duration '{}'", wait_arg);
+                    continue;
+                }
+                SCP_WARN(())("Expect waiting {}s", wait_arg);
                 processing = false;
-                ecmdev.notify(stod(getecmdstr(waitstr)), sc_core::SC_SEC);
-                ecmd.erase(0, ecmd.find_first_of("\n"));
-                if (ecmd != "") ecmd.erase(0, 1);
+                ecmdev.notify(delay_s, sc_core::SC_SEC);
                 break;
             }
             if (ecmd.substr(0, exitstr.length()) == exitstr) {
                 SCP_WARN(())("Expect caused exit");
+                ecmd.clear();
+                processing = false;
                 sc_core::sc_stop();
             }
             break;
