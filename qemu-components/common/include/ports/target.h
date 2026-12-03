@@ -97,6 +97,11 @@ public:
             return;
         }
 
+        if (!m_inst || !m_as) {
+            trans.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
+            return;
+        }
+
         if (const auto* ext = trans.get_extension<gs::QemuMemTxSecureTlmExtension>()) attrs.secure = ext->value;
         if (const auto* ext = trans.get_extension<gs::QemuMemTxSpaceTlmExtension>()) {
             attrs.space = static_cast<uint8_t>(ext->value);
@@ -138,13 +143,22 @@ public:
         default:
             /* TLM_IGNORE_COMMAND already handled above */
             m_inst->get().unlock_iothread();
-            assert(false);
+            trans.set_response_status(tlm::TLM_COMMAND_ERROR_RESPONSE);
+            pop_current_cpu(current_cpu_save);
             return;
         }
 
         m_inst->get().unlock_iothread();
 
-        trans.set_extension(new QemuMrHintTlmExtension(m_mr, addr));
+        QemuMrHintTlmExtension* existing_ext = nullptr;
+        trans.get_extension(existing_ext);
+        if (existing_ext != nullptr) {
+            existing_ext->copy_from(QemuMrHintTlmExtension(m_mr, addr));
+        } else if (trans.has_mm()) {
+            trans.set_auto_extension(new QemuMrHintTlmExtension(m_mr, addr));
+        } else {
+            trans.set_extension(new QemuMrHintTlmExtension(m_mr, addr));
+        }
 
         switch (res) {
         case qemu::MemoryRegionOps::MemTxOK:
@@ -169,9 +183,8 @@ public:
 
     virtual tlm::tlm_sync_enum nb_transport_fw(TlmPayload& trans, tlm::tlm_phase& phase, sc_core::sc_time& t)
     {
-        /* TODO: report an error */
-        abort();
-        return tlm::TLM_ACCEPTED;
+        trans.set_response_status(tlm::TLM_COMMAND_ERROR_RESPONSE);
+        return tlm::TLM_COMPLETED;
     }
 
     virtual bool get_direct_mem_ptr(TlmPayload& trans, tlm::tlm_dmi& dmi_data) { return false; }
