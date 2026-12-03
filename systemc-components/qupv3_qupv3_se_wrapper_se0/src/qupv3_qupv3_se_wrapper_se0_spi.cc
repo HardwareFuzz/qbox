@@ -114,7 +114,7 @@ void qupv3_qupv3_se_wrapper_se0_spi::update_RX_FIFO_STATUS()
                                       ((bytes_in_fifo % FIFO_SLOT_ENTRY_SIZE) ? 1 : 0);
     GENI_RX_FIFO_STATUS[RX_LAST] = (bytes_in_fifo ? 1 : 0);
     GENI_M_IRQ_STATUS[M_RX_FIFO_LAST] = (bytes_in_fifo ? 1 : 0);
-    GENI_M_IRQ_STATUS[S_RX_FIFO_LAST] = (bytes_in_fifo ? 1 : 0);
+    GENI_S_IRQ_STATUS[S_RX_FIFO_LAST] = (bytes_in_fifo ? 1 : 0);
     GENI_RX_FIFO_STATUS[RX_LAST_BYTE_VALID] = (bytes_in_fifo > FIFO_SLOT_ENTRY_SIZE ? FIFO_SLOT_ENTRY_SIZE
                                                                                     : bytes_in_fifo);
 
@@ -126,11 +126,14 @@ void qupv3_qupv3_se_wrapper_se0_spi::receive(tlm::tlm_generic_payload& txn, sc_c
     if (bytes_in_fifo >= MAX_BYTES) {
         GENI_M_IRQ_STATUS[RX_FIFO_WR_ERR] = 1;
         irq_update.notify(sc_core::SC_ZERO_TIME);
+        return;
     }
-    sc_assert(bytes_in_fifo < MAX_BYTES);
+    if (data == nullptr) return;
 
     unsigned char* fifo = (unsigned char*)(&(GENI_RX_FIFO[0]));
-    uint32_t write_bytes = std::min(MAX_BYTES - bytes_in_fifo, static_cast<uint32_t>(txn.get_streaming_width()));
+    uint32_t txn_bytes = txn.get_streaming_width() ? static_cast<uint32_t>(txn.get_streaming_width())
+                                                   : static_cast<uint32_t>(txn.get_data_length());
+    uint32_t write_bytes = std::min(MAX_BYTES - bytes_in_fifo, txn_bytes);
     memcpy(&fifo[bytes_in_fifo], data, write_bytes);
     bytes_in_fifo += write_bytes;
     SCP_TRACE(())
@@ -157,6 +160,9 @@ void qupv3_qupv3_se_wrapper_se0_spi::do_reset(bool value)
         GENI_FW_REVISION = (p_master) ? 0x1FF : 0x5FF; // Slave or Master protocol
         SPI_SLAVE_EN = (p_master) ? 0x0 : 0x1;
         GENI_CFG_SEQ_START = (p_master) ? 0x0 : 0x1;
+        bytes_in_fifo = 0;
+        rx_trans_len = 0;
+        tx_trans_len = 0;
     }
 }
 
@@ -167,11 +173,11 @@ void qupv3_qupv3_se_wrapper_se0_spi::end_of_elaboration()
 
     /* READ functionality */
     GENI_RX_FIFO.post_read([&](TXN(txn)) {
-        if (bytes_in_fifo <= 0) {
+        if (bytes_in_fifo == 0) {
             GENI_M_IRQ_STATUS[RX_FIFO_RD_ERR] = 1;
             irq_update.notify(sc_core::SC_ZERO_TIME);
+            return;
         }
-        sc_assert(bytes_in_fifo > 0);
         unsigned char* data = txn.get_data_ptr();
         unsigned char* fifo = (unsigned char*)(&(GENI_RX_FIFO[0]));
 
@@ -223,8 +229,10 @@ void qupv3_qupv3_se_wrapper_se0_spi::end_of_elaboration()
     });
 
     GENI_TX_FIFO.post_write([&](TXN(txn)) {
-        sc_assert(txn.get_address() == 0);
-        sc_assert(tx_trans_len > 0);
+        if (tx_trans_len == 0) {
+            SCP_WARN(()) << "GENI_TX_FIFO write with tx_trans_len == 0 ignored";
+            return;
+        }
         unsigned char* data = txn.get_data_ptr();
 
         if ((GENI_M_CMD0[OPCODE] == static_cast<uint32_t>(SPI_OPCODE::SPI_TX_ONLY_OPCODE)) ||
@@ -241,7 +249,7 @@ void qupv3_qupv3_se_wrapper_se0_spi::end_of_elaboration()
                 irq_update.notify(sc_core::SC_ZERO_TIME);
             }
         } else {
-            SCP_ERR(()) << "Error: M_CMD_0 is not set properly";
+            SCP_WARN(()) << "GENI_TX_FIFO write ignored: M_CMD_0 is not set properly";
         }
     });
 

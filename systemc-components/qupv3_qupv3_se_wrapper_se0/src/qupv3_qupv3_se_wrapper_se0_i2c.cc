@@ -100,7 +100,7 @@ void qupv3_qupv3_se_wrapper_se0_i2c::update_RX_FIFO_STATUS()
                                       ((bytes_in_fifo % FIFO_SLOT_ENTRY_SIZE) ? 1 : 0);
     GENI_RX_FIFO_STATUS[RX_LAST] = (bytes_in_fifo ? 1 : 0);
     GENI_M_IRQ_STATUS[M_RX_FIFO_LAST] = (bytes_in_fifo ? 1 : 0);
-    GENI_M_IRQ_STATUS[S_RX_FIFO_LAST] = (bytes_in_fifo ? 1 : 0);
+    GENI_S_IRQ_STATUS[S_RX_FIFO_LAST] = (bytes_in_fifo ? 1 : 0);
     GENI_RX_FIFO_STATUS[RX_LAST_BYTE_VALID] = (bytes_in_fifo > FIFO_SLOT_ENTRY_SIZE ? FIFO_SLOT_ENTRY_SIZE
                                                                                     : bytes_in_fifo);
 
@@ -117,18 +117,20 @@ void qupv3_qupv3_se_wrapper_se0_i2c::receive(tlm::tlm_generic_payload& txn, sc_c
         if (bytes_in_fifo >= MAX_BYTES) {
             GENI_M_IRQ_STATUS[RX_FIFO_WR_ERR] = 1;
             irq_update.notify(sc_core::SC_ZERO_TIME);
+            return;
         }
-        sc_assert(bytes_in_fifo < MAX_BYTES);
+        if (data == nullptr) return;
 
         unsigned char* fifo = (unsigned char*)(&(GENI_RX_FIFO[0]));
-        uint32_t write_bytes = std::min(MAX_BYTES - bytes_in_fifo, static_cast<uint32_t>(txn.get_streaming_width()));
+        uint32_t txn_bytes = txn.get_streaming_width() ? static_cast<uint32_t>(txn.get_streaming_width())
+                                                       : static_cast<uint32_t>(txn.get_data_length());
+        uint32_t write_bytes = std::min(MAX_BYTES - bytes_in_fifo, txn_bytes);
         memcpy(&fifo[bytes_in_fifo], data, write_bytes);
         bytes_in_fifo += write_bytes;
         SCP_TRACE(())
         ("received: {} byte has been received ({:.{}}) (fifo: {:.{}})", write_bytes, (char*)data, write_bytes,
          (char*)fifo, bytes_in_fifo);
-        rx_remaining_bytes -= static_cast<int32_t>(txn.get_streaming_width());
-        sc_assert(rx_remaining_bytes >= 0);
+        rx_remaining_bytes = std::max<int32_t>(0, rx_remaining_bytes - static_cast<int32_t>(write_bytes));
         if (rx_remaining_bytes == 0) {
             GENI_M_IRQ_STATUS[M_CMD_DONE] = 1;
         }
@@ -213,6 +215,11 @@ void qupv3_qupv3_se_wrapper_se0_i2c::do_reset(bool value)
         SE_IRQ_EN = 0xF;
         DMA_GENERAL_CFG = 0x0;      // Forcing contents to zero since DMA mode is not enabled
         SE_HW_PARAM_0 = 0x201029E4; // value read is 2040xxxx force it to the correct value
+        bytes_in_fifo = 0;
+        tx_trans_len = 0;
+        rx_trans_len = 0;
+        rx_remaining_bytes = 0;
+        config.reset();
     }
 }
 
@@ -224,11 +231,11 @@ void qupv3_qupv3_se_wrapper_se0_i2c::end_of_elaboration()
     /* READ functionality */
 
     GENI_RX_FIFO.post_read([&](TXN(txn)) {
-        if (bytes_in_fifo <= 0) {
+        if (bytes_in_fifo == 0) {
             GENI_M_IRQ_STATUS[RX_FIFO_RD_ERR] = 1;
             irq_update.notify(sc_core::SC_ZERO_TIME);
+            return;
         }
-        sc_assert(bytes_in_fifo > 0);
         unsigned char* data = txn.get_data_ptr();
         unsigned char* fifo = (unsigned char*)(&(GENI_RX_FIFO[0]));
 
@@ -296,7 +303,10 @@ void qupv3_qupv3_se_wrapper_se0_i2c::end_of_elaboration()
     });
 
     GENI_TX_FIFO.post_write([&](TXN(txn)) {
-        sc_assert(tx_trans_len > 0);
+        if (tx_trans_len == 0) {
+            SCP_WARN(()) << "GENI_TX_FIFO write with tx_trans_len == 0 ignored";
+            return;
+        }
         unsigned char* data = txn.get_data_ptr();
 
         if ((GENI_M_CMD0[OPCODE] == static_cast<uint32_t>(I2C_OPCODE::I2C_WRITE)) ||
@@ -318,7 +328,7 @@ void qupv3_qupv3_se_wrapper_se0_i2c::end_of_elaboration()
             }
 
         } else {
-            SCP_ERR(()) << "Error: M_CMD_0 is not set properly";
+            SCP_WARN(()) << "GENI_TX_FIFO write ignored: M_CMD_0 is not set properly";
         }
     });
 

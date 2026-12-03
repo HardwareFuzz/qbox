@@ -94,12 +94,16 @@ void qupv3_qupv3_se_wrapper_se0_uart::set_rx_fifo_status()
 
 void qupv3_qupv3_se_wrapper_se0_uart::fifo_mode_receive(tlm::tlm_generic_payload& txn)
 {
-    sc_assert(bytes_in_fifo < MAX_BYTES);
+    if (bytes_in_fifo >= MAX_BYTES) {
+        GENI_M_IRQ_STATUS[RX_FIFO_WR_ERR] = 1;
+        return;
+    }
     unsigned char* data = txn.get_data_ptr();
     uint32_t current_rx_len = static_cast<uint32_t>(txn.get_data_length());
 
     if (data == nullptr || current_rx_len == 0) {
-        SCP_FATAL(())("FIFO RX: Invalid data pointer or zero length");
+        SCP_WARN(())("FIFO RX: Invalid data pointer or zero length");
+        return;
     }
     unsigned char* fifo = reinterpret_cast<unsigned char*>(&GENI_RX_FIFO[0]);
     uint32_t write_bytes = std::min(MAX_BYTES - bytes_in_fifo, current_rx_len);
@@ -182,7 +186,11 @@ void qupv3_qupv3_se_wrapper_se0_uart::end_of_elaboration()
     /* FIFO MODE */
     /* FIFO READ functionality */
     GENI_RX_FIFO.post_read([&](TXN(txn)) {
-        sc_assert(bytes_in_fifo > 0);
+        if (bytes_in_fifo == 0) {
+            GENI_M_IRQ_STATUS[RX_FIFO_RD_ERR] = 1;
+            irq_update.notify(sc_core::SC_ZERO_TIME);
+            return;
+        }
         unsigned char* data = txn.get_data_ptr();
         unsigned char* fifo = reinterpret_cast<unsigned char*>(&GENI_RX_FIFO[0]);
         uint32_t read_bytes = std::min(bytes_in_fifo, static_cast<uint32_t>(txn.get_data_length()));
@@ -201,7 +209,6 @@ void qupv3_qupv3_se_wrapper_se0_uart::end_of_elaboration()
 
     /* FIFO WRITE functionality */
     GENI_TX_FIFO.post_write([&](TXN(txn)) {
-        sc_assert(txn.get_address() == 0); // must be first element in fifo.
         unsigned char* data = txn.get_data_ptr();
         uint32_t data_len = txn.get_data_length();
         if ((GENI_M_CMD0[OPCODE] != static_cast<uint32_t>(UART_OPCODE::START_TX)) || (UART_TX_TRANS_LEN <= 0)) {
@@ -246,7 +253,8 @@ void qupv3_qupv3_se_wrapper_se0_uart::end_of_elaboration()
         if (GENI_RX_FIFO_CTRL[SW_RX_FIFO_FLUSH]) {
             // Flush RX FIFO: clear byte counter and FIFO buffer
             bytes_in_fifo = 0;
-            memset(&GENI_RX_FIFO[0], 0, sizeof(GENI_RX_FIFO));
+            memset(&GENI_RX_FIFO[0], 0, MAX_BYTES);
+            backend_socket.can_receive_set(MAX_BYTES);
             GENI_RX_FIFO_CTRL[SW_RX_FIFO_FLUSH] = 0;
             GENI_M_IRQ_STATUS[M_RX_FIFO_LAST] = 1; // in FIFO mode Flush operation will end in RX_LAST IRQ
             GENI_S_IRQ_STATUS[S_RX_FIFO_LAST] = 1;
@@ -282,13 +290,16 @@ void qupv3_qupv3_se_wrapper_se0_uart::end_of_elaboration()
         uint32_t dma_tx_trans_len = static_cast<uint32_t>(DMA_TX_LENGTH);
         SCP_TRACE(())("DMA_TX_LENGTH.post_write() = {}", dma_tx_trans_len);
 
-        if (!dma_tx_address_is_vaild) {
-            SCP_FATAL(())("DMA TX: Invalid address");
-            sc_assert(false);
-        }
         if (dma_tx_trans_len == 0) {
-            SCP_FATAL(())("DMA TX: Zero length");
-            sc_assert(false);
+            SCP_WARN(())("DMA TX: Zero length ignored");
+            DMA_TX_LENGTH = 0;
+            return;
+        }
+        if (!dma_tx_address_is_vaild) {
+            SCP_WARN(())("DMA TX: Invalid address ignored");
+            DMA_TX_IRQ_STAT[TX_SBE] = 1;
+            irq_update.notify(sc_core::SC_ZERO_TIME);
+            return;
         }
         unsigned char* tx_buffer = new unsigned char[dma_tx_trans_len];
         // Perform DMA read and check return value
