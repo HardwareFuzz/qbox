@@ -61,6 +61,7 @@ protected:
 
 public:
     cci::cci_param<unsigned int> p_mp_affinity;
+    cci::cci_param<unsigned int> p_core_count;
     cci::cci_param<bool> p_has_el2;
     cci::cci_param<bool> p_has_el3;
     cci::cci_param<bool> p_start_powered_off;
@@ -88,6 +89,7 @@ public:
     cpu_arm_max(const sc_core::sc_module_name& name, QemuInstance& inst)
         : QemuCpuArm(name, inst, "max-arm")
         , p_mp_affinity("mp_affinity", 0, "Multi-processor affinity value")
+        , p_core_count("core_count", 0, "Number of cores in the CPU cluster")
         , p_has_el2("has_el2", true, "ARM virtualization extensions")
         , p_has_el3("has_el3", true, "ARM secure-mode extensions")
         , p_en_pauth("enable_pauth", true, "ARM pointer authentication")
@@ -128,6 +130,12 @@ public:
 
         if (!p_mp_affinity.is_default_value()) {
             cpu.set_prop_int("mp-affinity", p_mp_affinity);
+        }
+        if (!p_core_count.is_default_value()) {
+            if (p_core_count == 0) {
+                SCP_FATAL(()) << "core_count must be >= 1";
+            }
+            cpu.set_prop_int("core-count", p_core_count);
         }
         cpu.set_prop_bool("has_el2", p_has_el2);
         cpu.set_prop_bool("has_el3", p_has_el3);
